@@ -5,6 +5,7 @@ import ErrorBoundary from "@/components/ErrorBoundary";
 import ModalForm from "@/components/ModalForm";
 import Pagination from "@/components/Pagination";
 import { useToast } from "@/components/ToastProvider";
+import { fetchGlobalStats, fetchDailyChart } from "@/lib/federatedApi";
 import {
   ChartsSkeletonRow,
   KpiSkeletonGrid,
@@ -514,6 +515,7 @@ function CustomerProfileModal({
     </div>
   );
 }
+
 const NAV = [
   {
     id: "overview",
@@ -746,6 +748,11 @@ export default function SuperAdmin() {
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(appSettings);
 
+  // PRO FIX: Server-side stats
+  const [dbStats, setDbStats] = useState<any>(null);
+  const [dbChart, setDbChart] = useState<any[]>([]);
+
+  
   useEffect(() => {
     setSettings(appSettings);
   }, [appSettings]);
@@ -829,20 +836,24 @@ export default function SuperAdmin() {
     ? orders.find((o) => o.id === trackingOrderId) ?? null
     : null;
 
-  // Live KPIs
+  // PRO FIX: Use dbStats for KPIs instead of limited rows
+    // Reverted: Calculate locally now that we fetch up to 10,000 rows
   const activeOrders = orders.filter((o) => o.status !== "Cancelled");
   const deliveredOrders = orders.filter((o) => o.status === "Delivered");
   const totalRevenue = activeOrders.reduce((s, o) => s + o.total, 0);
   const totalOrders = orders.length;
+  const deliveredOrdersCount = deliveredOrders.length;
+  const activeOrdersCount = activeOrders.length;
+  const cancelledOrders = orders.filter((o) => o.status === "Cancelled").length;
+  
   const totalProducts = products.length;
   const lowStockCount = products.filter(
     (p) => p.stock > 0 && p.stock <= p.reorderLevel
   ).length;
   const outOfStockCount = products.filter((p) => p.stock === 0).length;
   const inventoryValue = products.reduce((sum, p) => sum + p.price * p.stock, 0);
-  const cancelledOrders = orders.filter((o) => o.status === "Cancelled").length;
-  const averageOrderValue = activeOrders.length
-    ? totalRevenue / activeOrders.length
+  const averageOrderValue = activeOrdersCount
+    ? totalRevenue / activeOrdersCount
     : 0;
 
   const orgRevenue = (["org-1", "org-2", "org-3"] as OrgKey[]).map((k) => {
@@ -864,7 +875,8 @@ export default function SuperAdmin() {
     };
   });
 
-  const dailySeries = getDailySalesSeries(orders);
+  // PRO FIX: Use dbChart for the chart data
+   const dailySeries = getDailySalesSeries(orders);
 
   // Live Filtered Inventory
   const filteredInventory = products.filter((product) => {
@@ -1351,13 +1363,13 @@ export default function SuperAdmin() {
                   {
                     label: "Total Revenue",
                     value: `${PHP}${totalRevenue.toLocaleString()}`,
-                    sub: `${deliveredOrders.length} delivered · ${activeOrders.length} active`,
+                    sub: `${deliveredOrdersCount} delivered · ${activeOrdersCount} active`,
                     color: "#8b5cf6",
                   },
                   {
                     label: "Total Orders",
                     value: totalOrders.toString(),
-                    sub: `${deliveredOrders.length} delivered`,
+                    sub: `${deliveredOrdersCount} delivered`,
                     color: "#14b8a6",
                   },
                   {
@@ -2809,7 +2821,7 @@ export default function SuperAdmin() {
           )}
 
           {/* ── SHARED ADMIN TOOLS SECTIONS (lazy-loaded) ── */}
-                   {["procurement", "finance", "returns", "security"].includes(
+          {["procurement", "finance", "returns", "security"].includes(
             activeNav
           ) && (
             <div className="w-full">

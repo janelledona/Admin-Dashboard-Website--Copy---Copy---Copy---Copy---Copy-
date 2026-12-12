@@ -684,10 +684,11 @@ export async function fetchFederatedOrders(
     };
   }
 
-  const { data, error } = await supabase
+   const { data, error } = await supabase
     .from("orders")
     .select("*")
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .limit(10000); // <--- ADD THIS
 
   if (error) {
     return {
@@ -1422,4 +1423,37 @@ export async function downloadServerCsv(
   a.remove();
   URL.revokeObjectURL(downloadUrl);
   return {};
+}
+export async function fetchGlobalStats(orgSlug: string) {
+  let schema = "public";
+  if (orgSlug === "org-1") schema = "org_1_data";
+  else if (orgSlug === "org-2") schema = "org_2_data";
+  else if (orgSlug === "org-3") schema = "org_3_data";
+
+  const { data, error } = await supabase.rpc('get_global_stats', { target_schema: schema });
+  if (error) {
+    console.error(error);
+    return null;
+  }
+  return data as {
+    total_revenue: number;
+    total_orders: number;
+    delivered_orders: number;
+    active_orders: number;
+    cancelled_orders: number;
+  };
+}
+
+export async function fetchDailyChart(orgSlug: string) {
+  let schema = "public";
+  if (orgSlug === "org-1") schema = "org_1_data";
+  else if (orgSlug === "org-2") schema = "org_2_data";
+  else if (orgSlug === "org-3") schema = "org_3_data";
+
+  const { data, error } = await supabase.rpc('get_daily_chart', { target_schema: schema });
+  if (error) {
+    console.error(error);
+    return [];
+  }
+  return data as { date_str: string; daily_revenue: number; daily_orders: number }[];
 }
