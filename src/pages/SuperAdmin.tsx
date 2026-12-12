@@ -1380,7 +1380,7 @@ export default function SuperAdmin() {
                   },
                   {
                     label: "Customers",
-                    value: customers.length.toString(),
+                    value: (selectedOrgSlug === "all" ? customers : customers.filter((c) => c.orgCode === (activeOrg?.orgCode ?? orgKeyToCode(selectedOrgSlug as OrgKey)))).length.toString(),
                     sub: "derived from live orders",
                     color: "#5b8def",
                   },

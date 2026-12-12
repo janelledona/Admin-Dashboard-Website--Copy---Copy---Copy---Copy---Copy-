@@ -1458,19 +1458,25 @@ export async function fetchDailyChart(orgSlug: string) {
   return data as { date_str: string; daily_revenue: number; daily_orders: number }[];
 }
 export async function fetchAccurateTotals(orgSlug: string) {
-  const orgFilter = orgSlug === "all" ? "all" : orgSlug.toUpperCase().replace("ORG-", "ORG-");
-  
-  const { data, error } = await supabase.rpc('get_federated_totals', { org_filter: orgFilter });
-  
-  if (error || !data) return null;
+  // Reads public.orders (the synced central table) instead of the empty
+  // org_N_data foreign schemas. "Completed" and "Delivered" both count as delivered.
+  const orgFilter = orgSlug === "all" ? "all" : orgSlug.toUpperCase();
 
-  // If "all", sum them up. If specific, just grab the one.
-  if (orgSlug === "all") {
-    return data.reduce((acc: any, curr: any) => ({
-      total_revenue: (acc.total_revenue || 0) + Number(curr.total_revenue),
-      total_orders: (acc.total_orders || 0) + Number(curr.total_orders),
-    }), { total_revenue: 0, total_orders: 0 });
+  const { data, error } = await supabase.rpc("get_org_totals", {
+    org_filter: orgFilter,
+  });
+
+  if (error || !data) {
+    console.error("get_org_totals failed", error);
+    return null;
   }
-  
-  return data[0];
+
+  const row = Array.isArray(data) ? data[0] : data;
+  return {
+    total_revenue: Number(row?.total_revenue ?? 0),
+    total_orders: Number(row?.total_orders ?? 0),
+    delivered_orders: Number(row?.delivered_orders ?? 0),
+    active_orders: Number(row?.active_orders ?? 0),
+    cancelled_orders: Number(row?.cancelled_orders ?? 0),
+  };
 }
