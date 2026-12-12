@@ -578,8 +578,8 @@ async function callOrgProxy(
 
     const baseUrl = import.meta.env.VITE_SUPABASE_URL as string;
     const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
-    const res = await fetch(
-      `${baseUrl}/functions/v1/org-proxy?resource=${resource}&org=${encodeURIComponent(orgSlug)}`,
+   const res = await fetch(
+  `${baseUrl}/functions/v1/org-proxy?resource=${resource}&org=${encodeURIComponent(orgSlug)}&limit=10000`,
       {
         method: "GET",
         headers: {
