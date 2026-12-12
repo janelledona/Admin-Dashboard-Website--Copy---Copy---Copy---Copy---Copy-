@@ -1,0 +1,10 @@
+{
+  "description": "Manage and monitor multiple department admins and their product progress efficiently with a centralized super admin dashboard for streamlined oversight.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
