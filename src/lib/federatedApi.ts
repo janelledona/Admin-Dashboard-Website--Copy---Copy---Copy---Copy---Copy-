@@ -1457,3 +1457,20 @@ export async function fetchDailyChart(orgSlug: string) {
   }
   return data as { date_str: string; daily_revenue: number; daily_orders: number }[];
 }
+export async function fetchAccurateTotals(orgSlug: string) {
+  const orgFilter = orgSlug === "all" ? "all" : orgSlug.toUpperCase().replace("ORG-", "ORG-");
+  
+  const { data, error } = await supabase.rpc('get_federated_totals', { org_filter: orgFilter });
+  
+  if (error || !data) return null;
+
+  // If "all", sum them up. If specific, just grab the one.
+  if (orgSlug === "all") {
+    return data.reduce((acc: any, curr: any) => ({
+      total_revenue: (acc.total_revenue || 0) + Number(curr.total_revenue),
+      total_orders: (acc.total_orders || 0) + Number(curr.total_orders),
+    }), { total_revenue: 0, total_orders: 0 });
+  }
+  
+  return data[0];
+}

@@ -5,7 +5,7 @@ import ErrorBoundary from "@/components/ErrorBoundary";
 import ModalForm from "@/components/ModalForm";
 import Pagination from "@/components/Pagination";
 import { useToast } from "@/components/ToastProvider";
-import { fetchGlobalStats, fetchDailyChart } from "@/lib/federatedApi";
+import { fetchAccurateTotals } from "@/lib/federatedApi";
 import {
   ChartsSkeletonRow,
   KpiSkeletonGrid,
@@ -748,11 +748,16 @@ export default function SuperAdmin() {
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(appSettings);
 
-  // PRO FIX: Server-side stats
-  const [dbStats, setDbStats] = useState<any>(null);
-  const [dbChart, setDbChart] = useState<any[]>([]);
+  const [realTotals, setRealTotals] = useState<any>(null);
 
-  
+  useEffect(() => {
+    async function loadTotals() {
+      const totals = await fetchAccurateTotals(selectedOrgSlug);
+      setRealTotals(totals);
+    }
+    loadTotals();
+  }, [selectedOrgSlug]);
+
   useEffect(() => {
     setSettings(appSettings);
   }, [appSettings]);
@@ -836,15 +841,11 @@ export default function SuperAdmin() {
     ? orders.find((o) => o.id === trackingOrderId) ?? null
     : null;
 
-  // PRO FIX: Use dbStats for KPIs instead of limited rows
-    // Reverted: Calculate locally now that we fetch up to 10,000 rows
-  const activeOrders = orders.filter((o) => o.status !== "Cancelled");
-  const deliveredOrders = orders.filter((o) => o.status === "Delivered");
-  const totalRevenue = activeOrders.reduce((s, o) => s + o.total, 0);
-  const totalOrders = orders.length;
-  const deliveredOrdersCount = deliveredOrders.length;
-  const activeOrdersCount = activeOrders.length;
-  const cancelledOrders = orders.filter((o) => o.status === "Cancelled").length;
+  const totalRevenue = realTotals?.total_revenue || 0;
+  const totalOrders = realTotals?.total_orders || 0;
+  const deliveredOrdersCount = realTotals?.delivered_orders || 0;
+  const activeOrdersCount = realTotals?.active_orders || 0;
+  const cancelledOrders = realTotals?.cancelled_orders || 0;
   
   const totalProducts = products.length;
   const lowStockCount = products.filter(
@@ -875,8 +876,7 @@ export default function SuperAdmin() {
     };
   });
 
-  // PRO FIX: Use dbChart for the chart data
-   const dailySeries = getDailySalesSeries(orders);
+  const dailySeries = getDailySalesSeries(orders);
 
   // Live Filtered Inventory
   const filteredInventory = products.filter((product) => {
