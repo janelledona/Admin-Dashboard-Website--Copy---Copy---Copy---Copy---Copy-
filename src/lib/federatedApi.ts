@@ -612,6 +612,28 @@ async function callOrgProxy(
   }
 }
 
+// Supabase returns at most 1000 rows per request, so read the central table in pages.
+async function fetchAllCentralRows(
+  table: "orders" | "products"
+): Promise<{ rows: Record<string, unknown>[]; error?: string }> {
+  const PAGE = 1000;
+  const MAX_ROWS = 50000;
+  const rows: Record<string, unknown>[] = [];
+  for (let from = 0; from < MAX_ROWS; from += PAGE) {
+    const { data, error } = await supabase
+      .from(table)
+      .select("*")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (error) return { rows, error: error.message };
+    const batch = (data ?? []) as Record<string, unknown>[];
+    rows.push(...batch);
+    if (batch.length < PAGE) break;
+  }
+  return { rows };
+}
+
 export async function fetchFederatedProducts(
   orgSlug: string = "all",
   orgs: Organization[] = []
@@ -624,8 +646,35 @@ export async function fetchFederatedProducts(
   // 1. Try secure encrypted Edge Function proxy first (no plaintext DB passwords!)
   const proxyRes = await callOrgProxy("products", orgSlug);
   if (proxyRes.usedProxy) {
+    const liveProducts = proxyRes.rows.map((r) => mapProductRow(r, "federated"));
+    const coveredKeys = new Set(liveProducts.map((p) => p.orgKey));
+
+    // Orgs the proxy could not reach (not configured or offline) fall back to the
+    // synced central table, so the "All Organizations" view never drops an org.
+    const { data: centralRows } = await supabase
+      .from("products")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    let centralExtra = (centralRows ?? [])
+      .map((row) => mapProductRow(row as Record<string, unknown>, "central"))
+      .filter((p) => !coveredKeys.has(p.orgKey));
+
+    if (orgSlug !== "all") {
+      const targetOrg = orgs.find(
+        (o) =>
+          o.slug === orgSlug ||
+          o.orgKey === orgSlug ||
+          o.orgCode.toLowerCase() === orgSlug.toLowerCase()
+      );
+      const targetKey = targetOrg?.orgKey ?? normalizeOrgKey(orgSlug);
+      centralExtra = centralExtra.filter(
+        (p) => p.orgSlug === orgSlug || p.orgKey === targetKey
+      );
+    }
+
     return {
-      products: proxyRes.rows.map((r) => mapProductRow(r, "federated")),
+      products: [...liveProducts, ...centralExtra],
       source: "federated",
       orgHealth: proxyRes.orgHealth,
     };
@@ -677,31 +726,48 @@ export async function fetchFederatedOrders(
 }> {
   const proxyRes = await callOrgProxy("orders", orgSlug);
   if (proxyRes.usedProxy) {
+    const liveOrders = proxyRes.rows.map((r) => mapOrderRow(r, "federated"));
+    const coveredKeys = new Set(liveOrders.map((o) => o.orgKey));
+
+    // Same fallback as products: fill in any org the proxy did not return.
+    const { rows: centralRows } = await fetchAllCentralRows("orders");
+
+    let centralExtra = centralRows
+      .map((row) => mapOrderRow(row, "central"))
+      .filter((o) => !coveredKeys.has(o.orgKey));
+
+    if (orgSlug !== "all") {
+      const targetOrg = orgs.find(
+        (o) =>
+          o.slug === orgSlug ||
+          o.orgKey === orgSlug ||
+          o.orgCode.toLowerCase() === orgSlug.toLowerCase()
+      );
+      const targetKey = targetOrg?.orgKey ?? normalizeOrgKey(orgSlug);
+      centralExtra = centralExtra.filter(
+        (o) => o.orgSlug === orgSlug || o.orgKey === targetKey
+      );
+    }
+
     return {
-      orders: proxyRes.rows.map((r) => mapOrderRow(r, "federated")),
+      orders: [...liveOrders, ...centralExtra],
       source: "federated",
       orgHealth: proxyRes.orgHealth,
     };
   }
 
-   const { data, error } = await supabase
-    .from("orders")
-    .select("*")
-    .order("created_at", { ascending: false })
-    .limit(10000); // <--- ADD THIS
+  const { rows: allRows, error } = await fetchAllCentralRows("orders");
 
-  if (error) {
+  if (error && allRows.length === 0) {
     return {
       orders: [],
       source: "central",
       orgHealth: proxyRes.orgHealth,
-      error: error.message,
+      error,
     };
   }
 
-  let mapped = (data ?? []).map((row) =>
-    mapOrderRow(row as Record<string, unknown>, "central")
-  );
+  let mapped = allRows.map((row) => mapOrderRow(row, "central"));
 
   if (orgSlug !== "all") {
     const targetOrg = orgs.find(
@@ -1480,3 +1546,4 @@ export async function fetchAccurateTotals(orgSlug: string) {
     cancelled_orders: Number(row?.cancelled_orders ?? 0),
   };
 }
+  
