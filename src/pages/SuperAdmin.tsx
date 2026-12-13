@@ -5,7 +5,15 @@ import ErrorBoundary from "@/components/ErrorBoundary";
 import ModalForm from "@/components/ModalForm";
 import Pagination from "@/components/Pagination";
 import { useToast } from "@/components/ToastProvider";
-import { fetchAccurateTotals } from "@/lib/federatedApi";
+import {
+  auditExternalOrgs,
+  fetchAccurateTotals,
+  fetchDailySalesTotals,
+  fetchOrgChartTotals,
+  type AccurateOrgTotals,
+  type DailySalesTotalRow,
+  type OrgChartTotalRow,
+} from "@/lib/federatedApi";
 import {
   ChartsSkeletonRow,
   KpiSkeletonGrid,
@@ -748,15 +756,30 @@ export default function SuperAdmin() {
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(appSettings);
 
-  const [realTotals, setRealTotals] = useState<any>(null);
+  const [realTotals, setRealTotals] = useState<AccurateOrgTotals | null>(null);
+  const [orgChartTotals, setOrgChartTotals] = useState<OrgChartTotalRow[]>([]);
+  const [dbDailySeries, setDbDailySeries] = useState<DailySalesTotalRow[]>([]);
+  const [sourceAuditLoading, setSourceAuditLoading] = useState(false);
+  const [sourceAuditResult, setSourceAuditResult] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     async function loadTotals() {
-      const totals = await fetchAccurateTotals(selectedOrgSlug);
-      setRealTotals(totals);
+      const [totals, chartRows, dailyRows] = await Promise.all([
+        fetchAccurateTotals(selectedOrgSlug),
+        fetchOrgChartTotals(),
+        fetchDailySalesTotals(selectedOrgSlug),
+      ]);
+      if (cancelled) return;
+      if (totals) setRealTotals(totals);
+      if (chartRows.length > 0) setOrgChartTotals(chartRows);
+      setDbDailySeries(dailyRows);
     }
-    loadTotals();
-  }, [selectedOrgSlug]);
+    void loadTotals();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedOrgSlug, lastSyncedAt, orders.length, products.length]);
 
   useEffect(() => {
     setSettings(appSettings);
@@ -841,42 +864,116 @@ export default function SuperAdmin() {
     ? orders.find((o) => o.id === trackingOrderId) ?? null
     : null;
 
-  const totalRevenue = realTotals?.total_revenue || 0;
-  const totalOrders = realTotals?.total_orders || 0;
-  const deliveredOrdersCount = realTotals?.delivered_orders || 0;
-  const activeOrdersCount = realTotals?.active_orders || 0;
-  const cancelledOrders = realTotals?.cancelled_orders || 0;
-  
-  const totalProducts = products.length;
-  const lowStockCount = products.filter(
-    (p) => p.stock > 0 && p.stock <= p.reorderLevel
-  ).length;
-  const outOfStockCount = products.filter((p) => p.stock === 0).length;
-  const inventoryValue = products.reduce((sum, p) => sum + p.price * p.stock, 0);
+  const useDbOverview = datePreset === "all" && realTotals !== null;
+  const fallbackActiveOrders = orders.filter((o) => o.status !== "Cancelled");
+  const totalRevenue = useDbOverview
+    ? realTotals.total_revenue
+    : fallbackActiveOrders.reduce((s, o) => s + o.total, 0);
+  const totalOrders = useDbOverview ? realTotals.total_orders : orders.length;
+  const deliveredOrdersCount = useDbOverview
+    ? realTotals.delivered_orders
+    : orders.filter((o) => o.status === "Delivered").length;
+  const activeOrdersCount = useDbOverview
+    ? realTotals.active_orders
+    : fallbackActiveOrders.length;
+  const pendingOrdersCount = useDbOverview
+    ? realTotals.pending_orders
+    : orders.filter((o) => o.status === "Placed").length;
+  const cancelledOrders = useDbOverview
+    ? realTotals.cancelled_orders
+    : orders.filter((o) => o.status === "Cancelled").length;
+
+  const totalProducts = useDbOverview ? realTotals.total_products : products.length;
+  const lowStockCount = useDbOverview
+    ? realTotals.low_stock_count
+    : products.filter((p) => p.stock > 0 && p.stock <= p.reorderLevel).length;
+  const outOfStockCount = useDbOverview
+    ? realTotals.out_of_stock_count
+    : products.filter((p) => p.stock === 0).length;
+  const inventoryValue = useDbOverview
+    ? realTotals.inventory_value
+    : products.reduce((sum, p) => sum + p.price * p.stock, 0);
+  const overviewCustomerCount = useDbOverview
+    ? realTotals.total_customers
+    : (selectedOrgSlug === "all"
+        ? customers
+        : customers.filter(
+            (c) =>
+              c.orgCode ===
+              (activeOrg?.orgCode ?? orgKeyToCode(selectedOrgSlug as OrgKey))
+          )
+      ).length;
+  const fallbackNonPendingOrders = fallbackActiveOrders.filter(
+    (o) => o.status !== "Placed"
+  );
+  const netMerchandiseSales = useDbOverview
+    ? realTotals.net_merchandise_sales
+    : fallbackNonPendingOrders.reduce(
+        (s, o) =>
+          s +
+          (o.subtotal !== undefined
+            ? o.subtotal
+            : Math.max(0, o.total - (o.deliveryFee ?? 0))),
+        0
+      );
+  const activeExclPendingOrders = useDbOverview
+    ? realTotals.active_excl_pending_orders
+    : fallbackNonPendingOrders.length;
   const averageOrderValue = activeOrdersCount
     ? totalRevenue / activeOrdersCount
     : 0;
 
   const orgRevenue = (["org-1", "org-2", "org-3"] as OrgKey[]).map((k) => {
     const matchedOrg = organizations.find((o) => o.orgKey === k);
+    const code = matchedOrg?.orgCode ?? orgKeyToCode(k);
+    const sqlRow =
+      datePreset === "all"
+        ? orgChartTotals.find((r) => r.org_code === code)
+        : undefined;
     const orgOrders = orders.filter((o) => o.orgKey === k);
-    const rev = orgOrders
-      .filter((o) => o.status !== "Cancelled")
-      .reduce((s, o) => s + o.total, 0);
+    const rev = sqlRow
+      ? sqlRow.total_revenue
+      : orgOrders
+          .filter((o) => o.status !== "Cancelled")
+          .reduce((s, o) => s + o.total, 0);
+    const netSales = sqlRow
+      ? sqlRow.net_merchandise_sales
+      : orgOrders
+          .filter((o) => o.status !== "Cancelled" && o.status !== "Placed")
+          .reduce(
+            (s, o) =>
+              s +
+              (o.subtotal !== undefined
+                ? o.subtotal
+                : Math.max(0, o.total - (o.deliveryFee ?? 0))),
+            0
+          );
+    const netCount = sqlRow
+      ? sqlRow.active_excl_pending_orders
+      : orgOrders.filter(
+          (o) => o.status !== "Cancelled" && o.status !== "Placed"
+        ).length;
     return {
       orgKey: k,
       label: matchedOrg?.name ?? ORG_META[k].shortLabel,
       shortLabel: ORG_META[k].shortLabel,
-      code: matchedOrg?.orgCode ?? orgKeyToCode(k),
+      code,
       color: ORG_META[k].color,
       revenue: rev,
-      products: products.filter((p) => p.orgKey === k).length,
-      orders: orgOrders.length,
+      netSales,
+      netCount,
+      products: sqlRow
+        ? sqlRow.total_products
+        : products.filter((p) => p.orgKey === k).length,
+      orders: sqlRow ? sqlRow.total_orders : orgOrders.length,
       orgSlug: matchedOrg?.slug,
     };
   });
 
-  const dailySeries = getDailySalesSeries(orders);
+  const dailySeries =
+    datePreset === "all" && dbDailySeries.length > 0
+      ? dbDailySeries
+      : getDailySalesSeries(orders);
 
   // Live Filtered Inventory
   const filteredInventory = products.filter((product) => {
@@ -1363,13 +1460,14 @@ export default function SuperAdmin() {
                   {
                     label: "Total Revenue",
                     value: `${PHP}${totalRevenue.toLocaleString()}`,
-                    sub: `${deliveredOrdersCount} delivered · ${activeOrdersCount} active`,
+                    sub: `${deliveredOrdersCount} delivered · ${pendingOrdersCount} pending · ${activeOrdersCount} active`,
+                    extra: `Excl. Pending & Delivery: ${PHP}${netMerchandiseSales.toLocaleString()} (${activeExclPendingOrders} orders)`,
                     color: "#8b5cf6",
                   },
                   {
                     label: "Total Orders",
                     value: totalOrders.toString(),
-                    sub: `${deliveredOrdersCount} delivered`,
+                    sub: `${deliveredOrdersCount} delivered · ${pendingOrdersCount} pending`,
                     color: "#14b8a6",
                   },
                   {
@@ -1380,11 +1478,11 @@ export default function SuperAdmin() {
                   },
                   {
                     label: "Customers",
-                    value: (selectedOrgSlug === "all" ? customers : customers.filter((c) => c.orgCode === (activeOrg?.orgCode ?? orgKeyToCode(selectedOrgSlug as OrgKey)))).length.toString(),
-                    sub: "derived from live orders",
+                    value: overviewCustomerCount.toString(),
+                    sub: "synced registered & verified buyers",
                     color: "#5b8def",
                   },
-                ].map(({ label, value, sub, color }) => (
+                ].map(({ label, value, sub, extra, color }) => (
                   <div
                     key={label}
                     className="rounded-2xl p-5"
@@ -1405,6 +1503,14 @@ export default function SuperAdmin() {
                     >
                       {sub}
                     </div>
+                    {extra && (
+                      <div
+                        className="text-[11px] mt-1 font-medium"
+                        style={{ color: "#c4b5fd" }}
+                      >
+                        {extra}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1486,6 +1592,8 @@ export default function SuperAdmin() {
                     code,
                     color,
                     revenue,
+                    netSales,
+                    netCount,
                     products: prodCount,
                     orders: orderCount,
                     orgSlug,
@@ -1535,6 +1643,13 @@ export default function SuperAdmin() {
                             style={{ color: "#8888aa" }}
                           >
                             Revenue
+                          </div>
+                          <div
+                            className="text-[10px] mt-0.5 truncate"
+                            style={{ color: "#a5b4fc" }}
+                            title={`Excl. Pending & Delivery (${netCount} orders)`}
+                          >
+                            Net: {PHP}{netSales.toLocaleString()}
                           </div>
                         </div>
                         <div
@@ -1889,14 +2004,56 @@ export default function SuperAdmin() {
                     for tracking live sales, inventory, and ledgers.
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowAddOrg(!showAddOrg)}
-                  className="px-4 py-2 rounded-xl text-sm font-bold text-white"
-                  style={{ background: "#8b5cf6" }}
-                >
-                  + Create Organization
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      void (async () => {
+                        setSourceAuditLoading(true);
+                        const res = await auditExternalOrgs();
+                        setSourceAuditResult(JSON.stringify(res, null, 2));
+                        setSourceAuditLoading(false);
+                      })();
+                    }}
+                    disabled={sourceAuditLoading}
+                    className="px-4 py-2 rounded-xl text-sm font-bold text-white disabled:opacity-50"
+                    style={{ background: "#14b8a6" }}
+                  >
+                    {sourceAuditLoading ? "Auditing…" : "Audit Live Sources"}
+                  </button>
+                  <button
+                    onClick={() => setShowAddOrg(!showAddOrg)}
+                    className="px-4 py-2 rounded-xl text-sm font-bold text-white"
+                    style={{ background: "#8b5cf6" }}
+                  >
+                    + Create Organization
+                  </button>
+                </div>
               </div>
+
+              {sourceAuditResult && (
+                <div
+                  className="p-4 rounded-2xl border flex flex-col gap-2"
+                  style={{ background: "#13131f", borderColor: "#2e2e4a" }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-teal-400">
+                      Live Source Schema &amp; Count Audit
+                    </span>
+                    <button
+                      onClick={() => setSourceAuditResult(null)}
+                      className="text-xs text-gray-400 hover:text-white"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <pre
+                    id="live-source-audit-json"
+                    className="text-[11px] text-gray-200 overflow-x-auto max-h-96 whitespace-pre-wrap"
+                  >
+                    {sourceAuditResult}
+                  </pre>
+                </div>
+              )}
 
               {showAddOrg && (
                 <form

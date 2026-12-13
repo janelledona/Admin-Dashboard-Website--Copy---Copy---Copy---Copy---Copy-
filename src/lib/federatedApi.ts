@@ -153,7 +153,17 @@ function mapOrderRow(
     customerName: String(row.customer_name ?? "Unknown Customer"),
     customerEmail: String(row.customer_email ?? ""),
     total: Number(row.total ?? row.total_amount ?? row.subtotal ?? 0),
-costTotal: Number(row.cost_total ?? 0),
+    subtotal:
+      row.subtotal !== undefined && row.subtotal !== null
+        ? Number(row.subtotal)
+        : undefined,
+    deliveryFee:
+      row.delivery_fee !== undefined && row.delivery_fee !== null
+        ? Number(row.delivery_fee)
+        : row.shipping_fee !== undefined && row.shipping_fee !== null
+          ? Number(row.shipping_fee)
+          : undefined,
+    costTotal: Number(row.cost_total ?? 0),
     status,
     organization: row.organization
       ? String(row.organization)
@@ -614,7 +624,7 @@ async function callOrgProxy(
 
 // Supabase returns at most 1000 rows per request, so read the central table in pages.
 async function fetchAllCentralRows(
-  table: "orders" | "products"
+  table: "orders" | "products" | "customers"
 ): Promise<{ rows: Record<string, unknown>[]; error?: string }> {
   const PAGE = 1000;
   const MAX_ROWS = 50000;
@@ -647,17 +657,19 @@ export async function fetchFederatedProducts(
   const proxyRes = await callOrgProxy("products", orgSlug);
   if (proxyRes.usedProxy) {
     const liveProducts = proxyRes.rows.map((r) => mapProductRow(r, "federated"));
-    const coveredKeys = new Set(liveProducts.map((p) => p.orgKey));
+    const coveredKeys = new Set<OrgKey>([
+      ...liveProducts.map((p) => p.orgKey),
+      ...proxyRes.orgHealth
+        .filter((h) => h.status === "online")
+        .map((h) => normalizeOrgKey(h.slug)),
+    ]);
 
     // Orgs the proxy could not reach (not configured or offline) fall back to the
     // synced central table, so the "All Organizations" view never drops an org.
-    const { data: centralRows } = await supabase
-      .from("products")
-      .select("*")
-      .order("created_at", { ascending: false });
+    const { rows: centralRows } = await fetchAllCentralRows("products");
 
-    let centralExtra = (centralRows ?? [])
-      .map((row) => mapProductRow(row as Record<string, unknown>, "central"))
+    let centralExtra = centralRows
+      .map((row) => mapProductRow(row, "central"))
       .filter((p) => !coveredKeys.has(p.orgKey));
 
     if (orgSlug !== "all") {
@@ -680,24 +692,19 @@ export async function fetchFederatedProducts(
     };
   }
 
-  // 2. Central Supabase fallback (synced in real time via org-webhook)
-  const { data, error } = await supabase
-    .from("products")
-    .select("*")
-    .order("created_at", { ascending: false });
+  // 2. Central Supabase fallback (synced in real time via org-webhook, fully paginated)
+  const { rows: allRows, error } = await fetchAllCentralRows("products");
 
-  if (error) {
+  if (error && allRows.length === 0) {
     return {
       products: [],
       source: "central",
       orgHealth: proxyRes.orgHealth,
-      error: error.message,
+      error,
     };
   }
 
-  let mapped = (data ?? []).map((row) =>
-    mapProductRow(row as Record<string, unknown>, "central")
-  );
+  let mapped = allRows.map((row) => mapProductRow(row, "central"));
 
   if (orgSlug !== "all") {
     const targetOrg = orgs.find(
@@ -727,7 +734,12 @@ export async function fetchFederatedOrders(
   const proxyRes = await callOrgProxy("orders", orgSlug);
   if (proxyRes.usedProxy) {
     const liveOrders = proxyRes.rows.map((r) => mapOrderRow(r, "federated"));
-    const coveredKeys = new Set(liveOrders.map((o) => o.orgKey));
+    const coveredKeys = new Set<OrgKey>([
+      ...liveOrders.map((o) => o.orgKey),
+      ...proxyRes.orgHealth
+        .filter((h) => h.status === "online")
+        .map((h) => normalizeOrgKey(h.slug)),
+    ]);
 
     // Same fallback as products: fill in any org the proxy did not return.
     const { rows: centralRows } = await fetchAllCentralRows("orders");
@@ -829,18 +841,57 @@ export async function syncExternalOrgs(): Promise<{
   return { synced: json.synced, orgHealth: json.orgHealth };
 }
 
+export async function auditExternalOrgs(): Promise<{
+  ok?: boolean;
+  auditedAt?: string;
+  orgs?: unknown[];
+  error?: string;
+}> {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  if (!session?.access_token) {
+    return { error: "Please sign in again before auditing." };
+  }
+
+  const baseUrl = import.meta.env.VITE_SUPABASE_URL as string;
+  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+
+  const res = await fetch(`${baseUrl}/functions/v1/org-proxy?action=audit`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      apikey: anonKey,
+    },
+  });
+
+  if (!res.ok) {
+    let msg = `Audit failed (${res.status})`;
+    try {
+      const json = await res.json();
+      if (json?.error) msg = String(json.error);
+    } catch {
+      // ignore
+    }
+    return { error: msg };
+  }
+
+  return (await res.json()) as {
+    ok?: boolean;
+    auditedAt?: string;
+    orgs?: unknown[];
+  };
+}
+
 // =============================================================================
 // REAL CUSTOMERS TABLE (public.customers)
 // =============================================================================
 
 export async function fetchCustomers(): Promise<Customer[]> {
-  const { data, error } = await supabase
-    .from("customers")
-    .select("*")
-    .order("created_at", { ascending: false });
-
-  if (error || !data) return [];
-  return (data as Record<string, unknown>[]).map(mapCustomerRow);
+  const { rows, error } = await fetchAllCentralRows("customers");
+  if (error && rows.length === 0) return [];
+  return rows.map(mapCustomerRow);
 }
 
 export async function createCustomerDb(input: {
@@ -1523,9 +1574,47 @@ export async function fetchDailyChart(orgSlug: string) {
   }
   return data as { date_str: string; daily_revenue: number; daily_orders: number }[];
 }
-export async function fetchAccurateTotals(orgSlug: string) {
-  // Reads public.orders (the synced central table) instead of the empty
-  // org_N_data foreign schemas. "Completed" and "Delivered" both count as delivered.
+export interface AccurateOrgTotals {
+  total_revenue: number;
+  total_orders: number;
+  delivered_orders: number;
+  active_orders: number;
+  pending_orders: number;
+  cancelled_orders: number;
+  total_products: number;
+  inventory_value: number;
+  low_stock_count: number;
+  out_of_stock_count: number;
+  total_customers: number;
+  net_merchandise_sales: number;
+  active_excl_pending_orders: number;
+}
+
+export interface OrgChartTotalRow {
+  org_code: OrgCode;
+  total_revenue: number;
+  total_orders: number;
+  delivered_orders: number;
+  active_orders: number;
+  pending_orders: number;
+  cancelled_orders: number;
+  total_products: number;
+  total_customers: number;
+  net_merchandise_sales: number;
+  active_excl_pending_orders: number;
+}
+
+export interface DailySalesTotalRow {
+  date: string;
+  label: string;
+  revenue: number;
+  profit: number;
+  orderCount: number;
+}
+
+export async function fetchAccurateTotals(
+  orgSlug: string
+): Promise<AccurateOrgTotals | null> {
   const orgFilter = orgSlug === "all" ? "all" : orgSlug.toUpperCase();
 
   const { data, error } = await supabase.rpc("get_org_totals", {
@@ -1543,7 +1632,79 @@ export async function fetchAccurateTotals(orgSlug: string) {
     total_orders: Number(row?.total_orders ?? 0),
     delivered_orders: Number(row?.delivered_orders ?? 0),
     active_orders: Number(row?.active_orders ?? 0),
+    pending_orders: Number(row?.pending_orders ?? 0),
     cancelled_orders: Number(row?.cancelled_orders ?? 0),
+    total_products: Number(row?.total_products ?? 0),
+    inventory_value: Number(row?.inventory_value ?? 0),
+    low_stock_count: Number(row?.low_stock_count ?? 0),
+    out_of_stock_count: Number(row?.out_of_stock_count ?? 0),
+    total_customers: Number(row?.total_customers ?? 0),
+    net_merchandise_sales: Number(row?.net_merchandise_sales ?? 0),
+    active_excl_pending_orders: Number(row?.active_excl_pending_orders ?? 0),
   };
+}
+
+export async function fetchOrgChartTotals(): Promise<OrgChartTotalRow[]> {
+  const { data, error } = await supabase.rpc("get_org_chart_totals");
+  if (error || !data) {
+    console.error("get_org_chart_totals failed", error);
+    return [];
+  }
+  return (data as Record<string, unknown>[]).map((r) => ({
+    org_code: normalizeOrgCodeValue(r.org_code, "org-1"),
+    total_revenue: Number(r.total_revenue ?? 0),
+    total_orders: Number(r.total_orders ?? 0),
+    delivered_orders: Number(r.delivered_orders ?? 0),
+    active_orders: Number(r.active_orders ?? 0),
+    pending_orders: Number(r.pending_orders ?? 0),
+    cancelled_orders: Number(r.cancelled_orders ?? 0),
+    total_products: Number(r.total_products ?? 0),
+    total_customers: Number(r.total_customers ?? 0),
+    net_merchandise_sales: Number(r.net_merchandise_sales ?? 0),
+    active_excl_pending_orders: Number(r.active_excl_pending_orders ?? 0),
+  }));
+}
+
+export async function fetchDailySalesTotals(
+  orgSlug: string
+): Promise<DailySalesTotalRow[]> {
+  const orgFilter = orgSlug === "all" ? "all" : orgSlug.toUpperCase();
+  const PAGE = 1000;
+  const MAX_ROWS = 20000;
+  const rows: Record<string, unknown>[] = [];
+
+  for (let from = 0; from < MAX_ROWS; from += PAGE) {
+    const { data, error } = await supabase
+      .rpc("get_daily_sales_totals", { org_filter: orgFilter })
+      .order("sale_date", { ascending: true })
+      .range(from, from + PAGE - 1);
+
+    if (error || !data) {
+      if (from === 0) {
+        console.error("get_daily_sales_totals failed", error);
+        return [];
+      }
+      break;
+    }
+
+    const batch = data as Record<string, unknown>[];
+    rows.push(...batch);
+    if (batch.length < PAGE) break;
+  }
+
+  return rows.map((r) => {
+    const date = String(r.sale_date ?? "");
+    const parsed = new Date(`${date}T00:00:00`);
+    const label = Number.isNaN(parsed.getTime())
+      ? date.slice(5)
+      : parsed.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    return {
+      date,
+      label,
+      revenue: Number(r.revenue ?? 0),
+      profit: Number(r.profit ?? 0),
+      orderCount: Number(r.order_count ?? 0),
+    };
+  });
 }
   

@@ -202,6 +202,8 @@ export interface Order {
   customerName: string;
   customerEmail: string;
   total: number;
+  subtotal?: number;
+  deliveryFee?: number;
   costTotal: number;
   status: OrderStatus;
   organization: string;
@@ -477,6 +479,8 @@ export function mergeCustomersWithOrders(
     const existing = map.get(key);
     const countsTowardSpend = order.status !== "Cancelled";
 
+    // Attach order spend/counts only to real/synced customers in public.customers;
+    // do not invent synthetic customers from unverified/seeded order emails.
     if (existing) {
       if (countsTowardSpend) {
         existing.totalSpent += Number(order.total) || 0;
@@ -485,18 +489,6 @@ export function mergeCustomersWithOrders(
       if (!existing.orgKeys.includes(order.orgKey)) {
         existing.orgKeys.push(order.orgKey);
       }
-    } else if (email && !email.includes("unknown")) {
-      map.set(key, {
-        id: `cust-${key}`,
-        orgCode: codeKey,
-        name,
-        email: order.customerEmail || "—",
-        tierStatus: "Active",
-        accountBalance: 0,
-        totalSpent: countsTowardSpend ? Number(order.total) || 0 : 0,
-        orderCount: countsTowardSpend ? 1 : 0,
-        orgKeys: [order.orgKey],
-      });
     }
   });
 
@@ -528,11 +520,22 @@ export function buildOrderMilestones(
 
 export function normalizeOrderStatus(raw?: string | null): OrderStatus {
   const value = (raw ?? "").trim().toLowerCase();
+  if (value === "cancelled" || value === "canceled") return "Cancelled";
   const matched = [...ORDER_STAGES, "Cancelled" as OrderStatus].find(
     (s) => s.toLowerCase() === value
   );
   if (matched) return matched;
-  if (value === "completed" || value === "complete") return "Delivered";
-  if (value === "pending") return "Processing";
+  if (value === "completed" || value === "complete" || value === "delivered") {
+    return "Delivered";
+  }
+  if (value === "pending" || value === "to pay" || value === "unpaid" || value === "placed") {
+    return "Placed";
+  }
+  if (value === "confirmed" || value === "paid" || value === "to ship" || value === "packed") {
+    return "Packed";
+  }
+  if (value === "shipped" || value === "to receive" || value === "in transit") {
+    return "In Transit";
+  }
   return "Processing";
 }

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -263,6 +264,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [orgHealth, setOrgHealth] = useState<OrgHealthStatus[]>([]);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const refreshSeqRef = useRef(0);
   const [syncingOrgs, setSyncingOrgs] = useState(false);
 
   const [datePreset, setDatePreset] = useState<DateRangePreset>("all");
@@ -392,6 +394,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const refreshData = useCallback(async () => {
     if (!currentUser) return;
+    const seq = ++refreshSeqRef.current;
     setDataLoading(true);
     setDataError(null);
 
@@ -450,6 +453,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         fetchFederatedOrders(selectedOrgSlug, orgsRes.organizations),
       ]);
 
+      if (seq !== refreshSeqRef.current) return;
+
       setProducts(prodsRes.products);
       setOrders(ordsRes.orders);
       // Merge product & order org health so an error on EITHER resource is visible
@@ -471,11 +476,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const firstError = orgsRes.error || prodsRes.error || ordsRes.error;
       if (firstError) setDataError(firstError);
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setDataError(
         err instanceof Error ? err.message : "Failed to load data from Supabase."
       );
     } finally {
-      setDataLoading(false);
+      if (seq === refreshSeqRef.current) {
+        setDataLoading(false);
+      }
     }
   }, [currentUser, selectedOrgSlug]);
 
