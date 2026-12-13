@@ -10,6 +10,7 @@ import { AppContext } from "@/context/AppContextCore";
 import { supabase } from "@/lib/supabase";
 import {
   clearNotificationsDb,
+  clearReadNotificationsDb,
   createAuditLogDb,
   createCustomerDb,
   createLedgerTransactionDb,
@@ -40,6 +41,7 @@ import {
   markNotificationReadDb,
   saveAppSettingsDb,
   syncExternalOrgs,
+  syncOrgStaffAccounts,
   updateCustomerCrmDb,
   updateProfileTwoFactor,
   updatePurchaseOrderStatusDb,
@@ -47,10 +49,12 @@ import {
   updateReturnStatusDb,
   updateStaffProfileDb,
   type OrgHealthStatus,
+  type OrgStaffSyncEntry,
 } from "@/lib/federatedApi";
 import {
   filterOrdersByDateRange,
   mergeCustomersWithOrders,
+  ORG_META,
   resolveDateBounds,
   type AppNotification,
   type AppSettings,
@@ -99,6 +103,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   employeeActivityAlerts: true,
   compactLayout: false,
   showStoreBadges: true,
+  lowStockThreshold: 5,
+  defaultDateRange: "all",
 };
 
 export interface AppState {
@@ -172,6 +178,11 @@ export interface AppState {
     orgCode?: OrgCode | null;
     status: StaffStatus;
   }) => Promise<{ profile?: ProfileUser; error?: string }>;
+  syncStaffAccounts: () => Promise<{
+    ok: boolean;
+    orgs: OrgStaffSyncEntry[];
+    error?: string;
+  }>;
 
   dataSource: DataSource;
   dataLoading: boolean;
@@ -181,7 +192,7 @@ export interface AppState {
   lastSyncedAt: string | null;
   syncingOrgs: boolean;
   syncOrgsNow: () => Promise<{
-    synced?: { products: number; orders: number; customers: number };
+    synced?: { products: number; orders: number; customers: number; returns?: number };
     error?: string;
   }>;
   refreshData: () => Promise<void>;
@@ -235,10 +246,12 @@ export interface AppState {
     title: string;
     message: string;
     type?: AppNotification["type"];
+    orgKey?: OrgKey;
   }) => Promise<void>;
   markNotificationRead: (id: string) => Promise<void>;
-  markAllNotificationsRead: () => Promise<void>;
-  clearNotifications: () => Promise<void>;
+  markAllNotificationsRead: (orgKey?: string) => Promise<void>;
+  clearNotifications: (orgKey?: string) => Promise<void>;
+  clearReadNotifications: () => Promise<{ error?: string }>;
 
   appSettings: AppSettings;
   saveAppSettings: (next: AppSettings) => Promise<{ error?: string }>;
@@ -750,6 +763,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return res;
   }
 
+  async function syncStaffAccounts() {
+    const res = await syncOrgStaffAccounts();
+    if (res.ok) {
+      setStaffProfiles(await fetchStaffProfiles());
+      await addAuditLog(
+        "Synced",
+        "Staff Profiles",
+        `Connected staff accounts across ${res.orgs.filter((o) => !o.error).length} organizations`
+      );
+    }
+    return res;
+  }
+
   async function updateCustomerCrm(
     id: string,
     input: { tierStatus?: CustomerTier; notes?: string }
@@ -795,6 +821,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     title: string;
     message: string;
     type?: AppNotification["type"];
+    orgKey?: OrgKey;
   }) {
     await createNotificationDb(input);
     const updated = await fetchNotifications();
@@ -808,14 +835,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await markNotificationReadDb(id);
   }
 
-  async function markAllNotificationsRead() {
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-    await markAllNotificationsReadDb();
+  async function markAllNotificationsRead(orgKey = "all") {
+    const targetCode =
+      orgKey !== "all" && orgKey in ORG_META
+        ? ORG_META[orgKey as OrgKey].code
+        : undefined;
+    setNotifications((prev) =>
+      prev.map((n) =>
+        !targetCode || n.orgCode === targetCode ? { ...n, read: true } : n
+      )
+    );
+    await markAllNotificationsReadDb(targetCode);
   }
 
-  async function clearNotifications() {
-    setNotifications([]);
-    await clearNotificationsDb();
+  async function clearNotifications(orgKey = "all") {
+    const targetCode =
+      orgKey !== "all" && orgKey in ORG_META
+        ? ORG_META[orgKey as OrgKey].code
+        : undefined;
+    setNotifications((prev) =>
+      targetCode ? prev.filter((n) => n.orgCode !== targetCode) : []
+    );
+    await clearNotificationsDb(targetCode);
+  }
+
+  async function clearReadNotifications() {
+    const res = await clearReadNotificationsDb();
+    if (!res.error) {
+      setNotifications((prev) => prev.filter((n) => !n.read));
+      await addAuditLog("Cleaned", "Notifications", "Cleared read notifications");
+    }
+    return res;
   }
 
   // Promotions
@@ -957,6 +1007,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         staffProfiles,
         createStaffMember,
         updateStaffMember,
+        syncStaffAccounts,
         dataSource,
         dataLoading,
         dataError,
@@ -996,6 +1047,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         markNotificationRead,
         markAllNotificationsRead,
         clearNotifications,
+        clearReadNotifications,
         appSettings,
         saveAppSettings,
       }}

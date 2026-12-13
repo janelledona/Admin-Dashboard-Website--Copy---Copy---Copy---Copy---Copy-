@@ -6,7 +6,6 @@ import ModalForm from "@/components/ModalForm";
 import Pagination from "@/components/Pagination";
 import { useToast } from "@/components/ToastProvider";
 import {
-  auditExternalOrgs,
   fetchAccurateTotals,
   fetchDailySalesTotals,
   fetchOrgChartTotals,
@@ -22,13 +21,13 @@ import {
 } from "@/components/Skeletons";
 import { useApp } from "@/context/useApp";
 import {
+  filterNotificationsByOrg,
   getDailySalesSeries,
   getInitials,
   ORDER_STAGES,
   ORG_META,
   orgCodeToKey,
   orgKeyToCode,
-  type AppSettings,
   type Customer,
   type CustomerTier,
   type DateRangePreset,
@@ -47,6 +46,7 @@ const TransactionLedgerSection = lazy(
 const StaffAccountsSection = lazy(
   () => import("@/components/StaffAccountsSection")
 );
+const SettingsSection = lazy(() => import("@/components/SettingsSection"));
 
 const PHP = String.fromCharCode(0x20b1);
 
@@ -541,11 +541,6 @@ const NAV = [
     icon: "M4 7h16M6 7v13h12V7M9 7V4h6v3M9 12h6M9 16h6",
   },
   {
-    id: "procurement",
-    label: "Procurement",
-    icon: "M3 7h18M5 7l1-3h12l1 3M6 10v10h12V10",
-  },
-  {
     id: "orders",
     label: "All Orders",
     icon: "M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4zM3 6h18M16 10a4 4 0 0 1-8 0",
@@ -705,7 +700,6 @@ export default function SuperAdmin() {
     markAllNotificationsRead,
     clearNotifications,
     appSettings,
-    saveAppSettings,
   } = useApp();
 
   const toast = useToast();
@@ -749,18 +743,9 @@ export default function SuperAdmin() {
     "balance" | "spending" | "orders" | "name"
   >("balance");
 
-  // Settings (persisted directly to Supabase public.settings via AppContext)
-  const [settingsTab, setSettingsTab] = useState<
-    "general" | "stores" | "notifications" | "security" | "appearance" | "commerce"
-  >("general");
-  const [settingsSaved, setSettingsSaved] = useState(false);
-  const [settings, setSettings] = useState<AppSettings>(appSettings);
-
   const [realTotals, setRealTotals] = useState<AccurateOrgTotals | null>(null);
   const [orgChartTotals, setOrgChartTotals] = useState<OrgChartTotalRow[]>([]);
   const [dbDailySeries, setDbDailySeries] = useState<DailySalesTotalRow[]>([]);
-  const [sourceAuditLoading, setSourceAuditLoading] = useState(false);
-  const [sourceAuditResult, setSourceAuditResult] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -781,36 +766,13 @@ export default function SuperAdmin() {
     };
   }, [selectedOrgSlug, lastSyncedAt, orders.length, products.length]);
 
-  useEffect(() => {
-    setSettings(appSettings);
-  }, [appSettings]);
-
-  function updateSetting<K extends keyof AppSettings>(
-    key: K,
-    value: AppSettings[K]
-  ) {
-    setSettings((prev) => ({ ...prev, [key]: value }));
-    setSettingsSaved(false);
-  }
-
-  async function saveSettings() {
-    const { error } = await saveAppSettings(settings);
-    if (!error) {
-      setSettingsSaved(true);
-      toast.success("Settings saved to Supabase.");
-      window.setTimeout(() => setSettingsSaved(false), 2500);
-    } else {
-      toast.error(`Failed to save settings: ${error}`);
-    }
-  }
-
   async function handleSyncOrgs() {
     const res = await syncOrgsNow();
     if (res.error) {
       toast.error(res.error);
     } else {
       toast.success(
-        `Synced ${res.synced?.products ?? 0} products, ${res.synced?.orders ?? 0} orders, and ${res.synced?.customers ?? 0} customers.`
+        `Synced ${res.synced?.products ?? 0} products, ${res.synced?.orders ?? 0} orders, ${res.synced?.customers ?? 0} customers, and ${res.synced?.returns ?? 0} returns.`
       );
     }
   }
@@ -1033,6 +995,11 @@ export default function SuperAdmin() {
       )
     : customers;
 
+  const scopedNotifications = filterNotificationsByOrg(
+    notifications,
+    selectedOrgSlug
+  );
+
   const filteredCustomers = [...scopedCustomers]
     .filter((customer) => {
       const search = customerSearch.toLowerCase().trim();
@@ -1223,48 +1190,52 @@ export default function SuperAdmin() {
               onOpenCustomer={setProfileCustomer}
             />
 
-            <div
-              className="hidden xl:flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-xl"
-              style={{
-                background: realtimeConnected ? "#10b98120" : "#2e2e4a80",
-                color: realtimeConnected ? "#34d399" : "#8888aa",
-              }}
-              title={
-                lastSyncedAt
-                  ? `Last synced at ${lastSyncedAt}`
-                  : "Supabase Realtime channel"
-              }
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  realtimeConnected
-                    ? "bg-emerald-400 animate-pulse"
-                    : "bg-slate-400"
-                }`}
-              />
-              {realtimeConnected ? "Realtime Live" : "Connecting…"}
-            </div>
+            {appSettings.showStoreBadges && (
+              <>
+                <div
+                  className="hidden xl:flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-xl"
+                  style={{
+                    background: realtimeConnected ? "#10b98120" : "#2e2e4a80",
+                    color: realtimeConnected ? "#34d399" : "#8888aa",
+                  }}
+                  title={
+                    lastSyncedAt
+                      ? `Last synced at ${lastSyncedAt}`
+                      : "Supabase Realtime channel"
+                  }
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      realtimeConnected
+                        ? "bg-emerald-400 animate-pulse"
+                        : "bg-slate-400"
+                    }`}
+                  />
+                  {realtimeConnected ? "Realtime Live" : "Connecting…"}
+                </div>
 
-            <div
-              className="hidden xl:flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-xl"
-              style={{
-                background:
-                  dataSource === "federated" ? "#10b98120" : "#8b5cf620",
-                color: dataSource === "federated" ? "#34d399" : "#a78bfa",
-              }}
-              title={
-                dataSource === "federated"
-                  ? "Reading via encrypted org-proxy Edge Function"
-                  : "Reading central Supabase tables (synced via org-webhook)"
-              }
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  dataSource === "federated" ? "bg-emerald-400" : "bg-purple-400"
-                }`}
-              />
-              {dataSource === "federated" ? "Secure Proxy" : "Central DB"}
-            </div>
+                <div
+                  className="hidden xl:flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-xl"
+                  style={{
+                    background:
+                      dataSource === "federated" ? "#10b98120" : "#8b5cf620",
+                    color: dataSource === "federated" ? "#34d399" : "#a78bfa",
+                  }}
+                  title={
+                    dataSource === "federated"
+                      ? "Reading via encrypted org-proxy Edge Function"
+                      : "Reading central Supabase tables (synced via org-webhook)"
+                  }
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      dataSource === "federated" ? "bg-emerald-400" : "bg-purple-400"
+                    }`}
+                  />
+                  {dataSource === "federated" ? "Secure Proxy" : "Central DB"}
+                </div>
+              </>
+            )}
           </div>
         </header>
 
@@ -2004,56 +1975,14 @@ export default function SuperAdmin() {
                     for tracking live sales, inventory, and ledgers.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      void (async () => {
-                        setSourceAuditLoading(true);
-                        const res = await auditExternalOrgs();
-                        setSourceAuditResult(JSON.stringify(res, null, 2));
-                        setSourceAuditLoading(false);
-                      })();
-                    }}
-                    disabled={sourceAuditLoading}
-                    className="px-4 py-2 rounded-xl text-sm font-bold text-white disabled:opacity-50"
-                    style={{ background: "#14b8a6" }}
-                  >
-                    {sourceAuditLoading ? "Auditing…" : "Audit Live Sources"}
-                  </button>
-                  <button
-                    onClick={() => setShowAddOrg(!showAddOrg)}
-                    className="px-4 py-2 rounded-xl text-sm font-bold text-white"
-                    style={{ background: "#8b5cf6" }}
-                  >
-                    + Create Organization
-                  </button>
-                </div>
-              </div>
-
-              {sourceAuditResult && (
-                <div
-                  className="p-4 rounded-2xl border flex flex-col gap-2"
-                  style={{ background: "#13131f", borderColor: "#2e2e4a" }}
+                <button
+                  onClick={() => setShowAddOrg(!showAddOrg)}
+                  className="px-4 py-2 rounded-xl text-sm font-bold text-white"
+                  style={{ background: "#8b5cf6" }}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-teal-400">
-                      Live Source Schema &amp; Count Audit
-                    </span>
-                    <button
-                      onClick={() => setSourceAuditResult(null)}
-                      className="text-xs text-gray-400 hover:text-white"
-                    >
-                      Close
-                    </button>
-                  </div>
-                  <pre
-                    id="live-source-audit-json"
-                    className="text-[11px] text-gray-200 overflow-x-auto max-h-96 whitespace-pre-wrap"
-                  >
-                    {sourceAuditResult}
-                  </pre>
-                </div>
-              )}
+                  + Create Organization
+                </button>
+              </div>
 
               {showAddOrg && (
                 <form
@@ -2824,7 +2753,8 @@ export default function SuperAdmin() {
                   <h2 className="text-xl font-bold text-white">Notifications</h2>
                   <p className="text-xs mt-1" style={{ color: "#8888aa" }}>
                     Persistent ERP alerts stored in Supabase{" "}
-                    <code className="text-purple-400">public.notifications</code>.
+                    <code className="text-purple-400">public.notifications</code>
+                    {activeOrg ? ` · ${activeOrg.name}` : " · All Organizations"}.
                   </p>
                 </div>
                 <div className="flex gap-2">
@@ -2836,14 +2766,14 @@ export default function SuperAdmin() {
                     + New Alert
                   </button>
                   <button
-                    onClick={() => void markAllNotificationsRead()}
+                    onClick={() => void markAllNotificationsRead(selectedOrgSlug)}
                     className="px-3 py-2 rounded-xl text-xs font-semibold text-white"
                     style={{ background: "#2e2e4a" }}
                   >
                     Mark all read
                   </button>
                   <button
-                    onClick={() => void clearNotifications()}
+                    onClick={() => void clearNotifications(selectedOrgSlug)}
                     className="px-3 py-2 rounded-xl text-xs font-semibold"
                     style={{ background: "#f8717115", color: "#f87171" }}
                   >
@@ -2856,23 +2786,23 @@ export default function SuperAdmin() {
                 {[
                   {
                     label: "Unread",
-                    value: notifications.filter((n) => !n.read).length,
+                    value: scopedNotifications.filter((n) => !n.read).length,
                     color: "#8b5cf6",
                   },
                   {
                     label: "Orders",
-                    value: notifications.filter((n) => n.type === "order").length,
+                    value: scopedNotifications.filter((n) => n.type === "order").length,
                     color: "#14b8a6",
                   },
                   {
                     label: "Inventory",
-                    value: notifications.filter((n) => n.type === "inventory")
+                    value: scopedNotifications.filter((n) => n.type === "inventory")
                       .length,
                     color: "#f59e0b",
                   },
                   {
                     label: "Returns",
-                    value: notifications.filter((n) => n.type === "return")
+                    value: scopedNotifications.filter((n) => n.type === "return")
                       .length,
                     color: "#ef4444",
                   },
@@ -2905,8 +2835,8 @@ export default function SuperAdmin() {
                   border: "1px solid #2e2e4a",
                 }}
               >
-                {notifications.length > 0 ? (
-                  notifications.map((n) => (
+                {scopedNotifications.length > 0 ? (
+                  scopedNotifications.map((n) => (
                     <button
                       key={n.id}
                       onClick={() => void markNotificationRead(n.id)}
@@ -2943,9 +2873,32 @@ export default function SuperAdmin() {
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap justify-between gap-2">
-                          <span className="text-sm font-semibold text-white">
-                            {n.title}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="text-sm font-semibold text-white">
+                              {n.title}
+                            </span>
+                            {n.orgKey ? (
+                              <span
+                                className="text-[10px] px-2 py-0.5 rounded-full font-semibold"
+                                style={{
+                                  background: ORG_META[n.orgKey].bg,
+                                  color: ORG_META[n.orgKey].color,
+                                }}
+                              >
+                                {ORG_META[n.orgKey].shortLabel}
+                              </span>
+                            ) : (
+                              <span
+                                className="text-[10px] px-2 py-0.5 rounded-full font-semibold"
+                                style={{
+                                  background: "#ffffff12",
+                                  color: "#aaaabd",
+                                }}
+                              >
+                                Global
+                              </span>
+                            )}
+                          </div>
                           <span
                             className="text-[11px]"
                             style={{ color: "#8888aa" }}
@@ -2978,9 +2931,7 @@ export default function SuperAdmin() {
           )}
 
           {/* ── SHARED ADMIN TOOLS SECTIONS (lazy-loaded) ── */}
-          {["procurement", "finance", "returns", "security"].includes(
-            activeNav
-          ) && (
+          {["finance", "returns", "security"].includes(activeNav) && (
             <div className="w-full">
               <Suspense fallback={<TableSkeleton rows={5} />}>
                 <AdminTools section={activeNav} />
@@ -2990,342 +2941,9 @@ export default function SuperAdmin() {
 
           {/* ── SETTINGS ── */}
           {activeNav === "settings" && (
-            <div className="w-full max-w-6xl">
-              <div className="flex flex-col lg:flex-row gap-6">
-                <div className="lg:w-56 shrink-0">
-                  <h2 className="text-xl font-bold text-white">Settings</h2>
-                  <p
-                    className="text-xs mt-1 mb-4"
-                    style={{ color: "#8888aa" }}
-                  >
-                    Manage your Sari-Smart system.
-                  </p>
-                  <div className="flex lg:flex-col gap-1 overflow-x-auto">
-                    {(
-                      [
-                        ["general", "General"],
-                        ["stores", "Stores"],
-                        ["notifications", "Notifications"],
-                        ["security", "Security"],
-                        ["appearance", "Appearance"],
-                        ["commerce", "Commerce"],
-                      ] as const
-                    ).map(([id, label]) => (
-                      <button
-                        key={id}
-                        onClick={() => setSettingsTab(id)}
-                        className="whitespace-nowrap text-left px-3 py-2.5 rounded-xl text-xs font-medium"
-                        style={
-                          settingsTab === id
-                            ? { background: "#8b5cf622", color: "#a78bfa" }
-                            : { color: "#8888aa" }
-                        }
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div
-                  className="flex-1 rounded-2xl p-6"
-                  style={{
-                    background: "#1c1c2e",
-                    border: "1px solid #2e2e4a",
-                  }}
-                >
-                  {settingsTab === "general" && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-white">
-                        General Settings
-                      </h3>
-                      <p
-                        className="text-xs mt-1 mb-6"
-                        style={{ color: "#8888aa" }}
-                      >
-                        Basic information used throughout the admin system.
-                      </p>
-                      <div className="grid md:grid-cols-2 gap-4">
-                        {(
-                          [
-                            ["businessName", "Business Name"],
-                            ["tagline", "Tagline"],
-                            ["supportEmail", "Support Email"],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <label key={key} className="block">
-                            <span className="text-xs font-medium text-white">
-                              {label}
-                            </span>
-                            <input
-                              value={settings[key]}
-                              onChange={(e) =>
-                                updateSetting(key, e.target.value)
-                              }
-                              className="mt-2 w-full rounded-xl px-3 py-2.5 text-sm outline-none"
-                              style={{
-                                background: "#13131f",
-                                border: "1px solid #2e2e4a",
-                                color: "#fff",
-                              }}
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {settingsTab === "stores" && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-white">
-                        Store Management
-                      </h3>
-                      <p
-                        className="text-xs mt-1 mb-6"
-                        style={{ color: "#8888aa" }}
-                      >
-                        Control which storefronts are active.
-                      </p>
-                      <div className="flex flex-col gap-3">
-                        {(
-                          [
-                            [
-                              "storeOrg1",
-                              "ORG-1 · School Supplies",
-                              "School supplies, stationery, and educational retail",
-                              "#8b5cf6",
-                            ],
-                            [
-                              "storeOrg2",
-                              "ORG-2 · Appliance Marketplace",
-                              "Home and commercial appliance marketplace",
-                              "#14b8a6",
-                            ],
-                            [
-                              "storeOrg3",
-                              "ORG-3 · Uniforms & Fabrics",
-                              "School uniforms, workwear, and textile fabrics",
-                              "#f59e0b",
-                            ],
-                          ] as const
-                        ).map(([key, name, desc, color]) => (
-                          <div
-                            key={key}
-                            className="flex items-center justify-between rounded-2xl p-4"
-                            style={{ background: "#13131f" }}
-                          >
-                            <div>
-                              <div
-                                className="font-semibold text-sm"
-                                style={{ color }}
-                              >
-                                {name}
-                              </div>
-                              <div
-                                className="text-xs mt-1"
-                                style={{ color: "#8888aa" }}
-                              >
-                                {desc}
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => updateSetting(key, !settings[key])}
-                              className={`w-11 h-6 rounded-full p-1 transition-all ${
-                                settings[key] ? "bg-emerald-500" : "bg-white/10"
-                              }`}
-                            >
-                              <span
-                                className={`block w-4 h-4 rounded-full bg-white transition-transform ${
-                                  settings[key]
-                                    ? "translate-x-5"
-                                    : "translate-x-0"
-                                }`}
-                              />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {settingsTab === "notifications" && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-white">
-                        Notifications
-                      </h3>
-                      <div className="flex flex-col gap-2 mt-4">
-                        {(
-                          [
-                            ["orderAlerts", "New order alerts"],
-                            ["lowStockAlerts", "Low-stock alerts"],
-                            ["returnAlerts", "Return and refund alerts"],
-                            [
-                              "employeeActivityAlerts",
-                              "Employee activity alerts",
-                            ],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <label
-                            key={key}
-                            className="flex items-center justify-between rounded-xl p-4 cursor-pointer"
-                            style={{ background: "#13131f" }}
-                          >
-                            <span className="text-sm text-white">{label}</span>
-                            <input
-                              type="checkbox"
-                              checked={settings[key]}
-                              onChange={(e) =>
-                                updateSetting(key, e.target.checked)
-                              }
-                              className="w-4 h-4 accent-purple-500"
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {settingsTab === "security" && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-white">
-                        Security
-                      </h3>
-                      <div className="flex flex-col gap-3 mt-4">
-                        <label
-                          className="flex items-center justify-between rounded-xl p-4"
-                          style={{ background: "#13131f" }}
-                        >
-                          <div>
-                            <div className="text-sm text-white">
-                              Two-factor authentication
-                            </div>
-                            <div
-                              className="text-xs mt-1"
-                              style={{ color: "#8888aa" }}
-                            >
-                              Require an additional verification step for admin
-                              sign-in.
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={settings.twoFactor}
-                            onChange={(e) =>
-                              updateSetting("twoFactor", e.target.checked)
-                            }
-                            className="w-4 h-4 accent-purple-500"
-                          />
-                        </label>
-                      </div>
-                    </div>
-                  )}
-
-                  {settingsTab === "appearance" && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-white">
-                        Appearance
-                      </h3>
-                      <div className="flex flex-col gap-2 mt-4">
-                        {(
-                          [
-                            ["compactLayout", "Compact dashboard layout"],
-                            ["showStoreBadges", "Show store status badges"],
-                          ] as const
-                        ).map(([key, label]) => (
-                          <label
-                            key={key}
-                            className="flex items-center justify-between rounded-xl p-4"
-                            style={{ background: "#13131f" }}
-                          >
-                            <span className="text-sm text-white">{label}</span>
-                            <input
-                              type="checkbox"
-                              checked={settings[key]}
-                              onChange={(e) =>
-                                updateSetting(key, e.target.checked)
-                              }
-                              className="w-4 h-4 accent-purple-500"
-                            />
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {settingsTab === "commerce" && (
-                    <div>
-                      <h3 className="text-lg font-semibold text-white">
-                        Commerce Settings
-                      </h3>
-                      <div className="grid md:grid-cols-2 gap-4 mt-4">
-                        <label className="block">
-                          <span className="text-xs font-medium text-white">
-                            Tax Rate (%)
-                          </span>
-                          <input
-                            type="number"
-                            min="0"
-                            max="100"
-                            value={settings.taxRate}
-                            onChange={(e) =>
-                              updateSetting("taxRate", Number(e.target.value))
-                            }
-                            className="mt-2 w-full rounded-xl px-3 py-2.5 text-sm"
-                            style={{
-                              background: "#13131f",
-                              border: "1px solid #2e2e4a",
-                              color: "#fff",
-                            }}
-                          />
-                        </label>
-                        <label className="block">
-                          <span className="text-xs font-medium text-white">
-                            Free Shipping Minimum (₱)
-                          </span>
-                          <input
-                            type="number"
-                            min="0"
-                            value={settings.freeShippingMinimum}
-                            onChange={(e) =>
-                              updateSetting(
-                                "freeShippingMinimum",
-                                Number(e.target.value)
-                              )
-                            }
-                            className="mt-2 w-full rounded-xl px-3 py-2.5 text-sm"
-                            style={{
-                              background: "#13131f",
-                              border: "1px solid #2e2e4a",
-                              color: "#fff",
-                            }}
-                          />
-                        </label>
-                      </div>
-                    </div>
-                  )}
-
-                  <div
-                    className="flex items-center justify-end gap-3 mt-8 pt-5"
-                    style={{ borderTop: "1px solid #2e2e4a" }}
-                  >
-                    {settingsSaved && (
-                      <span className="text-xs text-emerald-400">
-                        ✓ Settings saved
-                      </span>
-                    )}
-                    <button
-                      onClick={() => void saveSettings()}
-                      className="px-5 py-2.5 rounded-xl text-sm font-semibold text-white hover:opacity-90"
-                      style={{
-                        background: "linear-gradient(135deg,#8b5cf6,#5b8def)",
-                      }}
-                    >
-                      Save Changes
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <Suspense fallback={<TableSkeleton rows={5} />}>
+              <SettingsSection />
+            </Suspense>
           )}
           </ErrorBoundary>
         </main>
@@ -3430,6 +3048,18 @@ export default function SuperAdmin() {
                 { value: "return", label: "Return" },
               ],
             },
+            {
+              name: "orgKey",
+              label: "Organization",
+              type: "select",
+              defaultValue: selectedOrgSlug,
+              options: [
+                { value: "all", label: "All Organizations (Global)" },
+                { value: "org-1", label: "School Supplies (ORG-1)" },
+                { value: "org-2", label: "Appliance Marketplace (ORG-2)" },
+                { value: "org-3", label: "Uniforms & Fabrics (ORG-3)" },
+              ],
+            },
           ]}
           onSubmit={async (v) => {
             await addNotification({
@@ -3439,6 +3069,10 @@ export default function SuperAdmin() {
                 v.type === "order" || v.type === "inventory" || v.type === "return"
                   ? v.type
                   : "system",
+              orgKey:
+                v.orgKey === "org-1" || v.orgKey === "org-2" || v.orgKey === "org-3"
+                  ? v.orgKey
+                  : undefined,
             });
             toast.success("Notification saved to Supabase.");
           }}

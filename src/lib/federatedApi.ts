@@ -7,9 +7,12 @@ import {
   ORG_META,
   orgCodeToKey,
   orgKeyToCode,
+  resolveOrderCost,
+  resolveProductCost,
   type AppNotification,
   type AppSettings,
   type AuditLog,
+  type CostSource,
   type Customer,
   type CustomerTier,
   type DataSource,
@@ -98,19 +101,31 @@ function mapProductRow(
   );
   const orgCode = normalizeOrgCodeValue(row.org_code, orgKey);
   const id = String(row.id ?? "");
+  const price = Number(row.price ?? 0);
+  const category = row.category ? String(row.category) : "General";
+  const resolved = resolveProductCost({
+    cost: Number(row.cost ?? 0),
+    price,
+    category,
+    orgCode,
+    costSource:
+      row.cost_source === "category_estimate" || row.cost_source === "store"
+        ? (row.cost_source as CostSource)
+        : undefined,
+  });
   return {
     id,
     name: String(row.name ?? "Unnamed Product"),
     sku: row.sku ? String(row.sku) : `SKU-${id.slice(0, 6).toUpperCase()}`,
-    price: Number(row.price ?? 0),
-// Fallback: If cost is 0 or null, assume it's 60% of the price
-cost: Number(row.cost) || Number(row.price ?? 0) * 0.6, 
+    price,
+    cost: resolved.cost,
+    costSource: resolved.costSource,
     stock: Number(row.stock ?? 0),
     reorderLevel: Number(row.reorder_level ?? 10),
     warehouse: row.warehouse
       ? String(row.warehouse)
       : `${ORG_META[orgKey].shortLabel} Hub`,
-    category: row.category ? String(row.category) : "General",
+    category,
     organization: row.organization
       ? String(row.organization)
       : ORG_META[orgKey].shortLabel,
@@ -147,23 +162,37 @@ function mapOrderRow(
         : new Date().toISOString().slice(0, 10))
   );
 
+  const total = Number(row.total ?? row.total_amount ?? row.subtotal ?? 0);
+  const subtotal =
+    row.subtotal !== undefined && row.subtotal !== null
+      ? Number(row.subtotal)
+      : undefined;
+  const resolvedCost = resolveOrderCost({
+    costTotal: Number(row.cost_total ?? 0),
+    total,
+    subtotal,
+    orgCode,
+    costSource:
+      row.cost_source === "category_estimate" || row.cost_source === "store"
+        ? (row.cost_source as CostSource)
+        : undefined,
+  });
+
   return {
     id,
     orderNumber,
     customerName: String(row.customer_name ?? "Unknown Customer"),
     customerEmail: String(row.customer_email ?? ""),
-    total: Number(row.total ?? row.total_amount ?? row.subtotal ?? 0),
-    subtotal:
-      row.subtotal !== undefined && row.subtotal !== null
-        ? Number(row.subtotal)
-        : undefined,
+    total,
+    subtotal,
     deliveryFee:
       row.delivery_fee !== undefined && row.delivery_fee !== null
         ? Number(row.delivery_fee)
         : row.shipping_fee !== undefined && row.shipping_fee !== null
           ? Number(row.shipping_fee)
           : undefined,
-    costTotal: Number(row.cost_total ?? 0),
+    costTotal: resolvedCost.cost,
+    costSource: resolvedCost.costSource,
     status,
     organization: row.organization
       ? String(row.organization)
@@ -226,6 +255,11 @@ function mapProfileRow(
     status,
     avatar: getInitials(name),
     twoFactorEnabled: Boolean(row.two_factor_enabled),
+    storeUserId: row.store_user_id ? String(row.store_user_id) : null,
+    storeSyncedAt: row.store_synced_at ? String(row.store_synced_at) : null,
+    storeLastSignInAt: row.store_last_sign_in_at
+      ? String(row.store_last_sign_in_at)
+      : null,
     createdAt: row.created_at ? String(row.created_at) : undefined,
   };
 }
@@ -462,6 +496,49 @@ export async function updateStaffProfileDb(input: {
     return { error: json.error ?? error?.message ?? "Failed to update staff profile." };
   }
   return { profile: mapProfileRow(data as Record<string, unknown>) };
+}
+
+export interface OrgStaffSyncEntry {
+  orgCode: OrgCode;
+  orgName: string;
+  connectedCount: number;
+  matchedEmails: string[];
+  provisionedEmails: string[];
+  error?: string;
+}
+
+export async function syncOrgStaffAccounts(): Promise<{
+  ok: boolean;
+  orgs: OrgStaffSyncEntry[];
+  syncedAt?: string;
+  error?: string;
+}> {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  if (!session?.access_token) {
+    return { ok: false, orgs: [], error: "Please sign in again." };
+  }
+
+  const baseUrl = import.meta.env.VITE_SUPABASE_URL as string;
+  const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+  const res = await fetch(`${baseUrl}/functions/v1/org-proxy?action=sync_staff`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      apikey: anonKey,
+      "Content-Type": "application/json",
+    },
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { ok: false, orgs: [], error: json.error ?? `HTTP ${res.status}` };
+  }
+  return {
+    ok: true,
+    orgs: Array.isArray(json.orgs) ? (json.orgs as OrgStaffSyncEntry[]) : [],
+    syncedAt: typeof json.syncedAt === "string" ? json.syncedAt : undefined,
+  };
 }
 
 export async function updateProfileTwoFactor(
@@ -798,7 +875,7 @@ export async function fetchFederatedOrders(
 }
 
 export async function syncExternalOrgs(): Promise<{
-  synced?: { products: number; orders: number; customers: number };
+  synced?: { products: number; orders: number; customers: number; returns?: number };
   orgHealth?: OrgHealthStatus[];
   error?: string;
 }> {
@@ -834,14 +911,14 @@ export async function syncExternalOrgs(): Promise<{
   }
 
   const json = (await res.json()) as {
-    synced?: { products: number; orders: number; customers: number };
+    synced?: { products: number; orders: number; customers: number; returns?: number };
     orgHealth?: OrgHealthStatus[];
   };
 
   return { synced: json.synced, orgHealth: json.orgHealth };
 }
 
-export async function auditExternalOrgs(): Promise<{
+export async function auditExternalOrgs(orgFilter = "all"): Promise<{
   ok?: boolean;
   auditedAt?: string;
   orgs?: unknown[];
@@ -858,13 +935,16 @@ export async function auditExternalOrgs(): Promise<{
   const baseUrl = import.meta.env.VITE_SUPABASE_URL as string;
   const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 
-  const res = await fetch(`${baseUrl}/functions/v1/org-proxy?action=audit`, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${session.access_token}`,
-      apikey: anonKey,
-    },
-  });
+  const res = await fetch(
+    `${baseUrl}/functions/v1/org-proxy?action=audit&org=${encodeURIComponent(orgFilter)}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${session.access_token}`,
+        apikey: anonKey,
+      },
+    }
+  );
 
   if (!res.ok) {
     let msg = `Audit failed (${res.status})`;
@@ -1029,7 +1109,8 @@ export async function fetchNotifications(): Promise<AppNotification[]> {
   const { data, error } = await supabase
     .from("notifications")
     .select("*")
-    .order("created_at", { ascending: false });
+    .order("created_at", { ascending: false })
+    .limit(500);
 
   if (error || !data) return [];
 
@@ -1039,12 +1120,28 @@ export async function fetchNotifications(): Promise<AppNotification[]> {
       rawType === "order" || rawType === "inventory" || rawType === "return"
         ? rawType
         : "system";
+    const rawOrgCode =
+      typeof r.org_code === "string" && r.org_code.trim()
+        ? r.org_code.trim()
+        : undefined;
+    const orgKey = rawOrgCode ? normalizeOrgKey(rawOrgCode) : undefined;
+    const orgCode = orgKey ? ORG_META[orgKey].code : undefined;
+    const organization =
+      typeof r.organization === "string" && r.organization.trim()
+        ? r.organization.trim()
+        : orgKey
+          ? ORG_META[orgKey].shortLabel
+          : undefined;
     return {
       id: String(r.id),
       title: String(r.title ?? "Notification"),
       message: String(r.message ?? ""),
       type,
       read: Boolean(r.read),
+      orgKey,
+      orgCode,
+      organization,
+      orgSlug: orgKey,
       createdAt: r.created_at
         ? String(r.created_at)
         : new Date().toISOString(),
@@ -1056,11 +1153,15 @@ export async function createNotificationDb(input: {
   title: string;
   message: string;
   type?: AppNotification["type"];
+  orgKey?: OrgKey;
 }): Promise<{ error?: string }> {
+  const orgMeta = input.orgKey ? ORG_META[input.orgKey] : null;
   const { error } = await supabase.from("notifications").insert({
     title: input.title,
     message: input.message,
     type: input.type ?? "system",
+    org_code: orgMeta?.code ?? null,
+    organization: orgMeta?.shortLabel ?? null,
     read: false,
   });
   return error ? { error: error.message } : {};
@@ -1070,12 +1171,33 @@ export async function markNotificationReadDb(id: string): Promise<void> {
   await supabase.from("notifications").update({ read: true }).eq("id", id);
 }
 
-export async function markAllNotificationsReadDb(): Promise<void> {
-  await supabase.from("notifications").update({ read: true }).eq("read", false);
+export async function markAllNotificationsReadDb(orgCode?: string): Promise<void> {
+  let q = supabase.from("notifications").update({ read: true }).eq("read", false);
+  if (orgCode) q = q.eq("org_code", orgCode);
+  await q;
 }
 
-export async function clearNotificationsDb(): Promise<void> {
-  await supabase.from("notifications").delete().not("id", "is", null);
+export async function clearNotificationsDb(orgCode?: string): Promise<void> {
+  let q = supabase.from("notifications").delete().not("id", "is", null);
+  if (orgCode) q = q.eq("org_code", orgCode);
+  await q;
+}
+
+export async function clearReadNotificationsDb(): Promise<{ error?: string }> {
+  const { error } = await supabase.from("notifications").delete().eq("read", true);
+  return error ? { error: error.message } : {};
+}
+
+export async function updateAdminPasswordDb(
+  newPassword: string
+): Promise<{ error?: string }> {
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  return error ? { error: error.message } : {};
+}
+
+export async function signOutGlobalDb(): Promise<{ error?: string }> {
+  const { error } = await supabase.auth.signOut({ scope: "global" });
+  return error ? { error: error.message } : {};
 }
 
 // =============================================================================
@@ -1123,14 +1245,22 @@ export async function deletePromotionDb(code: string): Promise<void> {
 // =============================================================================
 
 export async function fetchReturns(): Promise<ReturnRequest[]> {
-  const { data, error } = await supabase
-    .from("returns")
-    .select("*")
-    .order("created_at", { ascending: false });
+  const PAGE = 1000;
+  const MAX_ROWS = 20000;
+  const all: Record<string, unknown>[] = [];
+  for (let from = 0; from < MAX_ROWS; from += PAGE) {
+    const { data, error } = await supabase
+      .from("returns")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (error || !data) break;
+    all.push(...(data as Record<string, unknown>[]));
+    if (data.length < PAGE) break;
+  }
 
-  if (error || !data) return [];
-
-  return (data as Record<string, unknown>[]).map((r) => {
+  return all.map((r) => {
     const rawStatus = String(r.status ?? "Requested");
     const status: ReturnRequest["status"] =
       rawStatus === "Approved" ||
@@ -1138,14 +1268,20 @@ export async function fetchReturns(): Promise<ReturnRequest[]> {
       rawStatus === "Rejected"
         ? rawStatus
         : "Requested";
+    const orgCode = r.org_code
+      ? normalizeOrgCodeValue(r.org_code, "org-1")
+      : undefined;
     return {
       id: String(r.id),
+      requestNumber: r.request_number ? String(r.request_number) : undefined,
       orderId: String(r.order_number ?? ""),
       customerName: String(r.customer_name ?? ""),
       reason: String(r.reason ?? ""),
       refundAmount: Number(r.refund_amount ?? 0),
       status,
       restocked: Boolean(r.restocked),
+      orgCode,
+      orgKey: orgCode ? orgCodeToKey(orgCode) : undefined,
       date: r.created_at
         ? String(r.created_at).slice(0, 10)
         : new Date().toISOString().slice(0, 10),
@@ -1156,7 +1292,11 @@ export async function fetchReturns(): Promise<ReturnRequest[]> {
 export async function createReturnDb(
   request: Omit<ReturnRequest, "id" | "date">
 ): Promise<{ error?: string }> {
+  const orgCode =
+    request.orgCode ?? (request.orgKey ? orgKeyToCode(request.orgKey) : "ORG-1");
   const { error } = await supabase.from("returns").insert({
+    org_code: orgCode,
+    request_number: `MAN-${Date.now()}`,
     order_number: request.orderId,
     customer_name: request.customerName,
     reason: request.reason,
@@ -1351,6 +1491,14 @@ export async function fetchAppSettings(): Promise<AppSettings | null> {
     employeeActivityAlerts: Boolean(r.employee_activity_alerts ?? true),
     compactLayout: Boolean(r.compact_layout ?? false),
     showStoreBadges: Boolean(r.show_store_badges ?? true),
+    lowStockThreshold: Number(r.low_stock_threshold ?? 5) || 5,
+    defaultDateRange:
+      r.default_date_range === "7d" ||
+      r.default_date_range === "30d" ||
+      r.default_date_range === "90d" ||
+      r.default_date_range === "this_month"
+        ? r.default_date_range
+        : "all",
   };
 }
 
@@ -1380,6 +1528,8 @@ export async function saveAppSettingsDb(
       employee_activity_alerts: settings.employeeActivityAlerts,
       compact_layout: settings.compactLayout,
       show_store_badges: settings.showStoreBadges,
+      low_stock_threshold: Math.max(1, Math.round(settings.lowStockThreshold || 5)),
+      default_date_range: settings.defaultDateRange,
       updated_at: new Date().toISOString(),
     })
     .eq("id", 1);

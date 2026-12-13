@@ -117,6 +117,18 @@ function extractBuyer(row: Record<string, unknown>): {
     if (match) email = match[0].toLowerCase();
   }
 
+  let parsedAddrName = "";
+  let parsedAddrPhone = "";
+  if (typeof row.address === "string") {
+    const addrMatch = row.address
+      .trim()
+      .match(/^([^()\n\r·|]+?)\s*\(\s*([+\d][\d\s-]{5,})\s*\)(?:\s*[·•|\-:,]|$)/);
+    if (addrMatch) {
+      parsedAddrName = addrMatch[1].trim();
+      parsedAddrPhone = addrMatch[2].replace(/\s+/g, "").trim();
+    }
+  }
+
   const first = pick("firstName", "first_name");
   const last = pick("lastName", "last_name");
   const name =
@@ -132,9 +144,61 @@ function extractBuyer(row: Record<string, unknown>): {
       "receiver"
     ) ||
     [first, last].filter(Boolean).join(" ") ||
+    parsedAddrName ||
     (email ? email.split("@")[0] : "Customer");
-  const phone = pick("phone", "customer_phone", "contact", "mobile", "phone_number");
+  const phone =
+    pick("phone", "customer_phone", "contact", "mobile", "phone_number") ||
+    parsedAddrPhone;
   return { name, email, phone };
+}
+
+function foldLookupName(s: string): string {
+  return s
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+interface BuyerDirectoryLookup {
+  byPhone: Map<string, { email: string; name: string }>;
+  byName: Map<string, { email: string; name: string }>;
+}
+
+function buildDirectoryLookup(rows: Record<string, unknown>[]): BuyerDirectoryLookup {
+  const byPhone = new Map<string, { email: string; name: string }>();
+  const byName = new Map<string, { email: string; name: string }>();
+  for (const c of rows) {
+    const em = String(c.email ?? "").trim().toLowerCase();
+    if (!em || isSeedOrUnknownEmail(em)) continue;
+    const nm = String(c.full_name ?? c.name ?? "").trim();
+    const ph = String(c.phone ?? "").replace(/\D/g, "");
+    if (ph.length >= 6) byPhone.set(ph, { email: em, name: nm || em });
+    if (nm.length >= 3) byName.set(foldLookupName(nm), { email: em, name: nm });
+  }
+  return { byPhone, byName };
+}
+
+function resolveBuyerWithDirectory(
+  row: Record<string, unknown>,
+  lookup: BuyerDirectoryLookup
+): { name: string; email: string; phone: string } {
+  const buyer = extractBuyer(row);
+  if (buyer.email || (lookup.byPhone.size === 0 && lookup.byName.size === 0)) {
+    return buyer;
+  }
+  const digits = buyer.phone.replace(/\D/g, "");
+  const match =
+    (digits.length >= 6 ? lookup.byPhone.get(digits) : undefined) ??
+    (buyer.name && buyer.name !== "Customer"
+      ? lookup.byName.get(foldLookupName(buyer.name))
+      : undefined);
+  if (!match) return buyer;
+  return {
+    name: !buyer.name || buyer.name === "Customer" ? match.name : buyer.name,
+    email: match.email,
+    phone: buyer.phone,
+  };
 }
 
 function normalizeIsoDate(rawDate: unknown, createdAt: unknown): string {
@@ -172,6 +236,220 @@ function resolveOrderSubtotal(row: Record<string, unknown>): number {
   const total = resolveOrderTotal(row);
   const fee = resolveOrderDeliveryFee(row);
   return Math.max(0, Math.round((total - fee) * 100) / 100);
+}
+
+function getWholesaleCostRatio(
+  category?: string | null,
+  orgCode?: string | null
+): number {
+  const cat = (category ?? "").trim().toLowerCase();
+  const code = (orgCode ?? "").trim().toUpperCase();
+  if (cat.includes("television") || cat === "tv") return 0.78;
+  if (cat.includes("air condition") || cat.includes("aircon")) return 0.76;
+  if (cat.includes("refrigerator") || cat.includes("fridge")) return 0.75;
+  if (cat.includes("washing")) return 0.74;
+  if (cat.includes("kitchen")) return 0.68;
+  if (cat.includes("fan")) return 0.65;
+  if (cat.includes("paper")) return 0.62;
+  if (cat.includes("bind")) return 0.6;
+  if (cat.includes("notebook")) return 0.58;
+  if (cat.includes("desk") || cat.includes("tool")) return 0.56;
+  if (cat.includes("art") || cat.includes("craft")) return 0.55;
+  if (cat.includes("folder")) return 0.54;
+  if (cat.includes("writ") || cat.includes("pen")) return 0.52;
+  if (cat.includes("note") || cat.includes("tab")) return 0.5;
+  if (code === "ORG-2") return 0.74;
+  if (code === "ORG-1") return 0.57;
+  return 0.6;
+}
+
+function resolveProductWholesaleCost(
+  rawCost: number,
+  price: number,
+  category: string,
+  orgCode: string
+): { cost: number; costSource: "store" | "category_estimate" } {
+  if (Number.isFinite(rawCost) && rawCost > 0) {
+    return { cost: Math.round(rawCost * 100) / 100, costSource: "store" };
+  }
+  const ratio = getWholesaleCostRatio(category, orgCode);
+  return {
+    cost: Math.round((Number.isFinite(price) ? price : 0) * ratio * 100) / 100,
+    costSource: "category_estimate",
+  };
+}
+
+function resolveOrderWholesaleCost(
+  row: Record<string, unknown>,
+  orgCode: string
+): { costTotal: number; costSource: "store" | "category_estimate" } {
+  const dbCost = Number(row.cost_total ?? 0);
+  if (Number.isFinite(dbCost) && dbCost > 0) {
+    return {
+      costTotal: Math.round(dbCost * 100) / 100,
+      costSource:
+        row.cost_source === "category_estimate" ? "category_estimate" : "store",
+    };
+  }
+  const subtotal = resolveOrderSubtotal(row);
+  const linesRaw = Array.isArray(row.lines)
+    ? row.lines
+    : Array.isArray(row.items)
+      ? row.items
+      : null;
+  if (linesRaw && linesRaw.length > 0) {
+    let lineRev = 0;
+    let lineCost = 0;
+    for (const item of linesRaw) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const qty = Math.max(1, Number(rec.qty ?? rec.quantity ?? 1) || 1);
+      const unitPrice = Number(rec.price ?? rec.unit_price ?? 0);
+      const itemRev =
+        rec.subtotal !== undefined
+          ? Number(rec.subtotal)
+          : rec.total !== undefined
+            ? Number(rec.total)
+            : unitPrice * qty;
+      if (!Number.isFinite(itemRev) || itemRev <= 0) continue;
+      const cat = typeof rec.category === "string" ? rec.category : "";
+      lineRev += itemRev;
+      lineCost += itemRev * getWholesaleCostRatio(cat, orgCode);
+    }
+    if (lineRev > 0) {
+      const remaining = Math.max(0, subtotal - lineRev);
+      const totalEstimated =
+        lineCost + remaining * getWholesaleCostRatio(null, orgCode);
+      return {
+        costTotal: Math.round(totalEstimated * 100) / 100,
+        costSource: "category_estimate",
+      };
+    }
+  }
+  const ratio = getWholesaleCostRatio(null, orgCode);
+  return {
+    costTotal: Math.round(subtotal * ratio * 100) / 100,
+    costSource: "category_estimate",
+  };
+}
+
+function normalizeReturnStatus(
+  raw: unknown
+): "Requested" | "Approved" | "Refunded" | "Rejected" {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (
+    s.includes("refund") ||
+    s.includes("complet") ||
+    s.includes("resolv") ||
+    s.includes("closed") ||
+    s === "done"
+  ) {
+    return "Refunded";
+  }
+  if (
+    s.includes("reject") ||
+    s.includes("declin") ||
+    s.includes("cancel") ||
+    s.includes("denied")
+  ) {
+    return "Rejected";
+  }
+  if (s.includes("approv") || s.includes("accept")) {
+    return "Approved";
+  }
+  return "Requested";
+}
+
+function buildOrgReturns(
+  cfg: OrgProxyConfig,
+  returnRows: Record<string, unknown>[],
+  orderRows: Record<string, unknown>[]
+): Record<string, unknown>[] {
+  const orderById = new Map<string, Record<string, unknown>>();
+  for (const o of orderRows) {
+    if (o.id !== undefined && o.id !== null) orderById.set(String(o.id), o);
+    if (o.order_number !== undefined && o.order_number !== null) {
+      orderById.set(String(o.order_number), o);
+    }
+  }
+
+  const out: Record<string, unknown>[] = [];
+  const coveredOrderKeys = new Set<string>();
+
+  for (const r of returnRows) {
+    const orderKey = String(r.order_number ?? r.order_id ?? "");
+    const linkedOrder =
+      orderById.get(String(r.order_id ?? "")) ?? orderById.get(orderKey);
+    if (orderKey) coveredOrderKeys.add(orderKey);
+    if (linkedOrder?.id) coveredOrderKeys.add(String(linkedOrder.id));
+    if (linkedOrder?.order_number)
+      coveredOrderKeys.add(String(linkedOrder.order_number));
+
+    const buyer = linkedOrder ? extractBuyer(linkedOrder) : null;
+    const customerName =
+      (typeof r.customer_name === "string" && r.customer_name.trim()) ||
+      (typeof r.full_name === "string" && r.full_name.trim()) ||
+      buyer?.name ||
+      `${cfg.orgName} Customer`;
+    const orderNumber = String(
+      r.order_number ?? linkedOrder?.order_number ?? r.order_id ?? r.id ?? ""
+    );
+    const reqNumber = String(r.request_number ?? r.id ?? `RET-${orderNumber}`);
+    const reasonText =
+      [r.product_name, r.reason, r.description]
+        .filter((x) => typeof x === "string" && x.trim())
+        .join(" — ") || "Return / Refund request";
+    const refundAmt = Number(
+      r.refund_amount ??
+        r.requested_amount ??
+        (linkedOrder ? resolveOrderTotal(linkedOrder) : 0)
+    );
+
+    out.push({
+      org_code: cfg.orgCode,
+      request_number: reqNumber,
+      order_number: orderNumber || reqNumber,
+      customer_name: customerName,
+      reason: reasonText,
+      refund_amount: Number.isFinite(refundAmt) ? refundAmt : 0,
+      status: normalizeReturnStatus(r.status),
+      restocked: Boolean(r.stock_restored ?? r.restock_approved ?? r.restocked ?? false),
+      created_at: r.created_at ? String(r.created_at) : new Date().toISOString(),
+    });
+  }
+
+  // Extract inline `orders.refund` JSON objects (e.g. ORG-2 Appliance Marketplace)
+  for (const o of orderRows) {
+    const refundObj = parseJsonObject(o.refund);
+    if (!refundObj || Object.keys(refundObj).length === 0) continue;
+    const orderNum = String(o.order_number ?? o.id ?? "");
+    if (!orderNum || coveredOrderKeys.has(orderNum)) continue;
+
+    const buyer = extractBuyer(o);
+    const refundAmt = Number(
+      refundObj.amount ?? refundObj.refund_amount ?? resolveOrderTotal(o)
+    );
+    const payStatus = String(o.payment_status ?? "").toLowerCase();
+    const rawStatus =
+      refundObj.status ?? (payStatus.includes("refund") ? "Refunded" : "Requested");
+    const reasonText = String(
+      refundObj.reason ?? refundObj.note ?? refundObj.message ?? "Order refund request"
+    );
+
+    out.push({
+      org_code: cfg.orgCode,
+      request_number: `REF-${orderNum}`,
+      order_number: orderNum,
+      customer_name: buyer.name === "Customer" ? `${cfg.orgName} Buyer` : buyer.name,
+      reason: reasonText,
+      refund_amount: Number.isFinite(refundAmt) ? refundAmt : 0,
+      status: normalizeReturnStatus(rawStatus),
+      restocked: Boolean(refundObj.restocked ?? false),
+      created_at: o.created_at ? String(o.created_at) : new Date().toISOString(),
+    });
+  }
+
+  return out;
 }
 
 function resolveImageUrl(
@@ -254,18 +532,24 @@ function normalizeGenericProduct(
   const price = Number(
     row.price ?? row.unit_price ?? row.selling_price ?? row.amount ?? 0
   );
-  const cost = Number(row.cost ?? row.cost_price ?? row.unit_cost ?? 0);
-  const stockRaw =
+  const stock = Number(
     row.stock ??
-    row.quantity ??
-    row.qty ??
-    row.stock_quantity ??
-    row.stock_qty ??
-    row.inventory_count ??
-    row.available_stock ??
-    row.count;
-  const stock =
-    stockRaw !== undefined && stockRaw !== null ? Number(stockRaw) : 0;
+      row.stock_quantity ??
+      row.stock_qty ??
+      row.quantity ??
+      row.qty ??
+      row.available_stock ??
+      0
+  );
+  const category = String(
+    row.category ?? row.product_type ?? row.type ?? row.brand ?? "General"
+  );
+  const resolvedCost = resolveProductWholesaleCost(
+    Number(row.cost ?? row.cost_price ?? row.unit_cost ?? 0),
+    price,
+    category,
+    cfg.orgCode
+  );
 
   return {
     ...row,
@@ -273,11 +557,10 @@ function normalizeGenericProduct(
     name,
     sku,
     price: Number.isFinite(price) ? price : 0,
-    cost: Number.isFinite(cost) ? cost : 0,
+    cost: resolvedCost.cost,
+    cost_source: resolvedCost.costSource,
     stock: Number.isFinite(stock) ? stock : 0,
-    category: String(
-      row.category ?? row.product_type ?? row.type ?? row.brand ?? "General"
-    ),
+    category,
     organization: cfg.orgName,
     org_code: cfg.orgCode,
     image_url: extractImageUrl(row, orgUrl, siteUrl),
@@ -669,7 +952,11 @@ async function auditOrg(cfg: OrgProxyConfig) {
     }
 
     const custRes = await fetchTableSmart(orgUrl, orgKey, "customers", controller.signal);
+    const custProfRes = await fetchTableSmart(orgUrl, orgKey, "customer_profiles", controller.signal);
     const profRes = await fetchTableSmart(orgUrl, orgKey, "profiles", controller.signal);
+    const distinctOrderUserIds = new Set(
+      ordRows.map((o) => String(o.user_id ?? o.customer_id ?? "").trim()).filter(Boolean)
+    ).size;
 
     return {
       orgCode: cfg.orgCode,
@@ -685,16 +972,23 @@ async function auditOrg(cfg: OrgProxyConfig) {
         withEmail,
         withoutEmail,
         withUserId,
+        distinctOrderUserIds,
         distinctOrderEmails: distinctEmails.size,
         emailSourceCounts,
         statusBreakdown,
-        sampleRows: ordRows.slice(0, 2).map(sanitizeSampleRow),
+        sampleRows: ordRows.slice(0, 3).map(sanitizeSampleRow),
       },
       customersTable: {
         ok: custRes.ok,
         status: custRes.status,
         count: custRes.data.length,
         sampleRow: custRes.data[0] ? sanitizeSampleRow(custRes.data[0]) : null,
+      },
+      customerProfilesTable: {
+        ok: custProfRes.ok,
+        status: custProfRes.status,
+        count: custProfRes.data.length,
+        sampleRow: custProfRes.data[0] ? sanitizeSampleRow(custProfRes.data[0]) : null,
       },
       profilesTable: {
         ok: profRes.ok,
@@ -720,9 +1014,399 @@ async function auditOrg(cfg: OrgProxyConfig) {
   }
 }
 
+async function auditOrgStaff(cfg: OrgProxyConfig) {
+  const orgUrl = Deno.env.get(cfg.urlEnv)?.trim();
+  const orgKey = Deno.env.get(cfg.keyEnv)?.trim();
+  if (!orgUrl || !orgKey) {
+    return { orgCode: cfg.orgCode, orgName: cfg.orgName, configured: false };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25000);
+  try {
+    const spec = await inspectOpenApiSpec(orgUrl, orgKey, controller.signal);
+    const profRes = await fetchTableSmart(orgUrl, orgKey, "profiles", controller.signal);
+    const staffTblCandidates = spec.tableNames.filter((t) =>
+      /staff|admin|employee|member|user|account|role|seller|agent/i.test(t)
+    );
+    const extraTables: Record<string, unknown[]> = {};
+    for (const t of staffTblCandidates) {
+      if (t === "profiles") continue;
+      const r = await fetchTableSmart(orgUrl, orgKey, t, controller.signal);
+      if (r.ok) {
+        extraTables[t] = r.data.slice(0, 30).map((row) => {
+          const clean: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) {
+            if (/password|secret|token|hash/i.test(k)) continue;
+            clean[k] = v;
+          }
+          return clean;
+        });
+      }
+    }
+
+    const profileRows = profRes.ok
+      ? profRes.data.filter((p) => {
+          const r = String(p.role ?? "").toLowerCase();
+          return (
+            profRes.data.length <= 20 ||
+            r !== "customer" ||
+            Boolean(p.is_admin) ||
+            Boolean(p.is_super_admin)
+          );
+        })
+      : [];
+    const profileAdminIds = new Set(profileRows.map((p) => String(p.id ?? "")));
+
+    const authAdmins: Record<string, unknown>[] = [];
+    let authTotal = 0;
+    const res = await fetch(
+      `${orgUrl.replace(/\/$/, "")}/auth/v1/admin/users?per_page=1000&page=1`,
+      {
+        method: "GET",
+        headers: {
+          apikey: orgKey,
+          Authorization: `Bearer ${orgKey}`,
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as { users?: Record<string, unknown>[] };
+      const users = Array.isArray(json?.users) ? json.users : [];
+      authTotal = users.length;
+      for (const u of users) {
+        const appMeta = (u.app_metadata as Record<string, unknown> | undefined) ?? {};
+        const userMeta = (u.user_metadata as Record<string, unknown> | undefined) ?? {};
+        const role = String(
+          userMeta.role ?? appMeta.role ?? (userMeta.is_admin ? "admin" : "") ?? ""
+        ).toLowerCase();
+        if (
+          authTotal <= 20 ||
+          profileAdminIds.has(String(u.id ?? "")) ||
+          role.includes("admin") ||
+          role.includes("staff") ||
+          role.includes("super") ||
+          userMeta.is_admin === true ||
+          appMeta.is_admin === true ||
+          String(u.email ?? "").includes("local") ||
+          String(u.email ?? "").includes("admin") ||
+          String(u.email ?? "").includes("janelle") ||
+          String(u.email ?? "").includes("precious") ||
+          String(u.email ?? "").includes("axel") ||
+          String(u.email ?? "").includes("abigail")
+        ) {
+          authAdmins.push({
+            id: u.id,
+            email: u.email,
+            user_metadata: userMeta,
+            app_metadata: appMeta,
+            last_sign_in_at: u.last_sign_in_at ?? null,
+            created_at: u.created_at ?? null,
+          });
+        }
+      }
+    }
+
+    return {
+      orgCode: cfg.orgCode,
+      orgName: cfg.orgName,
+      configured: true,
+      tableNames: spec.tableNames,
+      profilesColumns: spec.tables?.profiles?.columns ?? null,
+      profilesCount: profRes.ok ? profRes.data.length : `HTTP ${profRes.status}`,
+      nonCustomerProfiles: profileRows,
+      extraStaffTables: extraTables,
+      authUsersTotal: authTotal,
+      authAdminOrStaffUsers: authAdmins,
+    };
+  } catch (err) {
+    return {
+      orgCode: cfg.orgCode,
+      orgName: cfg.orgName,
+      configured: true,
+      error: err instanceof Error ? err.message : "Failed",
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function syncStaffAcrossOrgs(
+  admin: ReturnType<typeof createClient>
+) {
+  const { data: centralStaff } = await admin
+    .from("profiles")
+    .select("*")
+    .order("created_at", { ascending: true });
+  const profilesList = (centralStaff ?? []) as Record<string, unknown>[];
+  const nowIso = new Date().toISOString();
+
+  const summary: {
+    orgCode: string;
+    orgName: string;
+    connectedCount: number;
+    matchedEmails: string[];
+    provisionedEmails: string[];
+    error?: string;
+  }[] = [];
+
+  for (const cfg of ORG_CONFIGS) {
+    const orgUrl = Deno.env.get(cfg.urlEnv)?.trim();
+    const orgKey = Deno.env.get(cfg.keyEnv)?.trim();
+    if (!orgUrl || !orgKey) {
+      summary.push({
+        orgCode: cfg.orgCode,
+        orgName: cfg.orgName,
+        connectedCount: 0,
+        matchedEmails: [],
+        provisionedEmails: [],
+        error: "Unconfigured",
+      });
+      continue;
+    }
+
+    const cleanUrl = orgUrl.replace(/\/$/, "");
+    const headers = {
+      apikey: orgKey,
+      Authorization: `Bearer ${orgKey}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+
+    const matchedEmails: string[] = [];
+    const provisionedEmails: string[] = [];
+
+    try {
+      const orgClient = createClient(cleanUrl, orgKey);
+      const { data: authData, error: authErr } = await orgClient.auth.admin.listUsers({
+        page: 1,
+        perPage: 1000,
+      });
+      if (authErr) throw authErr;
+      const storeUsers = authData?.users ?? [];
+      const storeByEmail = new Map(
+        storeUsers
+          .filter((u) => typeof u.email === "string" && u.email)
+          .map((u) => [String(u.email).trim().toLowerCase(), u])
+      );
+
+      // 1. Discover any store admins in ORG-1 admin_users or ORG-3 profiles not yet in Central
+      const discoveredStoreAdmins: {
+        email: string;
+        fullName: string;
+        role: "org_admin" | "staff";
+        storeUserId: string;
+        lastSignInAt: string | null;
+      }[] = [];
+
+      if (cfg.orgCode === "ORG-1") {
+        const admRes = await fetch(`${cleanUrl}/rest/v1/admin_users?select=*`, {
+          headers,
+        });
+        if (admRes.ok) {
+          const rows = (await admRes.json()) as Record<string, unknown>[];
+          for (const r of rows) {
+            const em = String(r.email ?? "").trim().toLowerCase();
+            if (!em) continue;
+            const authMatch = storeByEmail.get(em);
+            if (authMatch) {
+              const meta = (authMatch.user_metadata ?? {}) as Record<string, unknown>;
+              discoveredStoreAdmins.push({
+                email: em,
+                fullName: String(meta.full_name ?? em.split("@")[0]),
+                role: "org_admin",
+                storeUserId: authMatch.id,
+                lastSignInAt: authMatch.last_sign_in_at ?? null,
+              });
+            }
+          }
+        }
+      } else if (cfg.orgCode === "ORG-3") {
+        const pRes = await fetch(`${cleanUrl}/rest/v1/profiles?select=*`, {
+          headers,
+        });
+        if (pRes.ok) {
+          const rows = (await pRes.json()) as Record<string, unknown>[];
+          for (const r of rows) {
+            const roleStr = String(r.role ?? "").toLowerCase();
+            if (roleStr !== "admin" && roleStr !== "org_admin" && roleStr !== "staff") {
+              continue;
+            }
+            const em = String(r.email ?? "").trim().toLowerCase();
+            if (!em) continue;
+            const authMatch = storeByEmail.get(em);
+            discoveredStoreAdmins.push({
+              email: em,
+              fullName: String(r.full_name ?? em.split("@")[0]),
+              role: roleStr === "staff" ? "staff" : "org_admin",
+              storeUserId: String(authMatch?.id ?? r.id ?? ""),
+              lastSignInAt: authMatch?.last_sign_in_at ?? null,
+            });
+          }
+        }
+      }
+
+      // Ensure discovered real store admins exist in Central auth + public.profiles
+      const { data: orgRow } = await admin
+        .from("organizations")
+        .select("id")
+        .eq("org_code", cfg.orgCode)
+        .maybeSingle();
+      const orgId = orgRow?.id ? String(orgRow.id) : null;
+
+      for (const sa of discoveredStoreAdmins) {
+        const existingCentral = profilesList.find(
+          (p) => String(p.email ?? "").trim().toLowerCase() === sa.email
+        );
+        if (!existingCentral) {
+          const { data: created } = await admin.auth.admin.createUser({
+            email: sa.email,
+            password: `StoreSync#${Date.now().toString(36)}!`,
+            email_confirm: true,
+            user_metadata: {
+              full_name: sa.fullName,
+              username: sa.email.split("@")[0],
+              role: sa.role,
+              org_code: cfg.orgCode,
+              organization_id: orgId,
+              is_super_admin: false,
+              status: "Active",
+            },
+          });
+          if (created?.user?.id) {
+            const { data: insProf } = await admin
+              .from("profiles")
+              .upsert({
+                id: created.user.id,
+                email: sa.email,
+                full_name: sa.fullName,
+                username: sa.email.split("@")[0],
+                role: sa.role,
+                is_super_admin: false,
+                org_code: cfg.orgCode,
+                organization_id: orgId,
+                status: "Active",
+                store_user_id: sa.storeUserId,
+                store_synced_at: nowIso,
+                store_last_sign_in_at: sa.lastSignInAt,
+              })
+              .select("*")
+              .maybeSingle();
+            if (insProf) profilesList.push(insProf as Record<string, unknown>);
+          }
+        }
+      }
+
+      // 2. Push/Match all Central org staff assigned to cfg.orgCode into this org's Supabase
+      const assignedStaff = profilesList.filter(
+        (p) => !p.is_super_admin && String(p.org_code ?? "").toUpperCase() === cfg.orgCode
+      );
+
+      for (const emp of assignedStaff) {
+        const em = String(emp.email ?? "").trim().toLowerCase();
+        if (!em) continue;
+        const empName = String(emp.full_name ?? emp.username ?? em);
+        const empRole = String(emp.role ?? "org_admin").toLowerCase();
+        const empStatus = String(emp.status ?? "Active");
+
+        let storeUser = storeByEmail.get(em);
+        if (!storeUser) {
+          const { data: createdStoreUser, error: createStoreErr } =
+            await orgClient.auth.admin.createUser({
+              email: em,
+              password: `SariOrg#${Date.now().toString(36)}!`,
+              email_confirm: true,
+              user_metadata: {
+                full_name: empName,
+                username: String(emp.username ?? em.split("@")[0]),
+                role: empRole,
+                org_code: cfg.orgCode,
+                status: empStatus,
+                synced_from_central: true,
+              },
+            });
+          if (!createStoreErr && createdStoreUser?.user) {
+            storeUser = createdStoreUser.user;
+            storeByEmail.set(em, storeUser);
+            provisionedEmails.push(em);
+          }
+        } else {
+          matchedEmails.push(em);
+        }
+
+        if (storeUser) {
+          // Ensure org role tables mirror Central assignment cleanly
+          if (cfg.orgCode === "ORG-1" && empRole === "org_admin") {
+            const checkAdm = await fetch(
+              `${cleanUrl}/rest/v1/admin_users?email=eq.${encodeURIComponent(em)}&select=email`,
+              { headers }
+            );
+            if (checkAdm.ok) {
+              const existingRows = (await checkAdm.json()) as unknown[];
+              if (existingRows.length === 0) {
+                await fetch(`${cleanUrl}/rest/v1/admin_users`, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ email: em }),
+                });
+              }
+            }
+          } else if (cfg.orgCode === "ORG-3") {
+            await fetch(`${cleanUrl}/rest/v1/profiles`, {
+              method: "POST",
+              headers: { ...headers, Prefer: "resolution=merge-duplicates" },
+              body: JSON.stringify({
+                id: storeUser.id,
+                email: em,
+                full_name: empName,
+                role: empRole === "staff" ? "staff" : "admin",
+              }),
+            });
+          }
+
+          await admin
+            .from("profiles")
+            .update({
+              store_user_id: storeUser.id,
+              store_synced_at: nowIso,
+              store_last_sign_in_at: storeUser.last_sign_in_at ?? null,
+            })
+            .eq("id", String(emp.id));
+        }
+      }
+
+      summary.push({
+        orgCode: cfg.orgCode,
+        orgName: cfg.orgName,
+        connectedCount: matchedEmails.length + provisionedEmails.length,
+        matchedEmails,
+        provisionedEmails,
+      });
+    } catch (err) {
+      summary.push({
+        orgCode: cfg.orgCode,
+        orgName: cfg.orgName,
+        connectedCount: 0,
+        matchedEmails,
+        provisionedEmails,
+        error: err instanceof Error ? err.message : "Sync failed",
+      });
+    }
+  }
+
+  // Stamp Super Admin's global sync timestamp
+  await admin
+    .from("profiles")
+    .update({ store_synced_at: nowIso })
+    .eq("is_super_admin", true);
+
+  return summary;
+}
+
 async function fetchOrgResource(
   cfg: OrgProxyConfig,
-  resource: "products" | "orders" | "customers"
+  resource: "products" | "orders" | "customers" | "returns"
 ) {
   const orgUrl = Deno.env.get(cfg.urlEnv)?.trim();
   const orgKey = Deno.env.get(cfg.keyEnv)?.trim();
@@ -848,6 +1532,32 @@ async function fetchOrgResource(
         controller.signal
       );
       if (ordRes.ok) {
+        const needsLookup = ordRes.data.some((row) => !extractBuyer(row).email);
+        let lookup: BuyerDirectoryLookup = {
+          byPhone: new Map(),
+          byName: new Map(),
+        };
+        if (needsLookup) {
+          const cpRes = await fetchTableSmart(
+            orgUrl,
+            orgKey,
+            "customer_profiles",
+            controller.signal
+          );
+          if (cpRes.ok && cpRes.data.length > 0) {
+            lookup = buildDirectoryLookup(cpRes.data);
+          } else {
+            const cRes = await fetchTableSmart(
+              orgUrl,
+              orgKey,
+              "customers",
+              controller.signal
+            );
+            if (cRes.ok && cRes.data.length > 0) {
+              lookup = buildDirectoryLookup(cRes.data);
+            }
+          }
+        }
         return {
           orgCode: cfg.orgCode,
           slug: cfg.slug,
@@ -857,8 +1567,9 @@ async function fetchOrgResource(
           complete: ordRes.complete,
           authoritativeCustomers: false,
           rows: ordRes.data.map((row) => {
-            const buyer = extractBuyer(row);
+            const buyer = resolveBuyerWithDirectory(row, lookup);
             const total = resolveOrderTotal(row);
+            const resolvedCost = resolveOrderWholesaleCost(row, cfg.orgCode);
             return {
               ...row,
               order_number: String(
@@ -867,6 +1578,10 @@ async function fetchOrgResource(
               customer_name: buyer.name,
               customer_email: buyer.email,
               total,
+              subtotal: resolveOrderSubtotal(row),
+              delivery_fee: resolveOrderDeliveryFee(row),
+              cost_total: resolvedCost.costTotal,
+              cost_source: resolvedCost.costSource,
               date: normalizeIsoDate(row.date, row.created_at),
               organization: cfg.orgName,
               org_code: cfg.orgCode,
@@ -931,6 +1646,50 @@ async function fetchOrgResource(
 
     // Resource === "customers":
     // Prefer dedicated customers table, then customer_profiles, then registered profiles with email+role.
+    if (resource === "returns") {
+      const retRes = await fetchTableSmart(
+        orgUrl,
+        orgKey,
+        "return_requests",
+        controller.signal
+      );
+      if (retRes.ok) {
+        return {
+          orgCode: cfg.orgCode,
+          slug: cfg.slug,
+          label: cfg.label,
+          orgName: cfg.orgName,
+          status: "online",
+          complete: retRes.complete,
+          authoritativeCustomers: false,
+          rows: retRes.data,
+        };
+      }
+      if (retRes.status === 404) {
+        return {
+          orgCode: cfg.orgCode,
+          slug: cfg.slug,
+          label: cfg.label,
+          orgName: cfg.orgName,
+          status: "online",
+          complete: true,
+          authoritativeCustomers: false,
+          rows: [],
+        };
+      }
+      return {
+        orgCode: cfg.orgCode,
+        slug: cfg.slug,
+        label: cfg.label,
+        orgName: cfg.orgName,
+        status: "offline",
+        complete: false,
+        authoritativeCustomers: false,
+        error: `HTTP ${retRes.status}`,
+        rows: [],
+      };
+    }
+
     const custRes = await fetchTableSmart(
       orgUrl,
       orgKey,
@@ -1119,16 +1878,41 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    if (action === "audit_staff") {
+      const staffAudits = await Promise.all(ORG_CONFIGS.map(auditOrgStaff));
+      return new Response(
+        JSON.stringify({ ok: true, orgs: staffAudits }),
+        {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        }
+      );
+    }
+
+    if (req.method === "POST" && action === "sync_staff") {
+      const admin = createClient(supabaseUrl, serviceRoleKey);
+      const orgs = await syncStaffAcrossOrgs(admin);
+      return new Response(
+        JSON.stringify({ ok: true, syncedAt: new Date().toISOString(), orgs }),
+        {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        }
+      );
+    }
+
     if (req.method === "POST" && action === "sync") {
       const admin = createClient(supabaseUrl, serviceRoleKey);
       let syncedProducts = 0;
       let syncedOrders = 0;
       let syncedCustomers = 0;
+      let syncedReturns = 0;
 
-      const [prodResults, ordResults, custResults] = await Promise.all([
+      const [prodResults, ordResults, custResults, retResults] = await Promise.all([
         Promise.all(ORG_CONFIGS.map((c) => fetchOrgResource(c, "products"))),
         Promise.all(ORG_CONFIGS.map((c) => fetchOrgResource(c, "orders"))),
         Promise.all(ORG_CONFIGS.map((c) => fetchOrgResource(c, "customers"))),
+        Promise.all(ORG_CONFIGS.map((c) => fetchOrgResource(c, "returns"))),
       ]);
 
       // 1. Products (idempotent upsert by id or (org_code, sku) + orphan prune)
@@ -1149,6 +1933,8 @@ Deno.serve(async (req: Request) => {
             sku: skuVal,
             price: Number(p.price ?? 0),
             cost: Number(p.cost ?? 0),
+            cost_source:
+              p.cost_source === "category_estimate" ? "category_estimate" : "store",
             stock: Number(p.stock ?? 0),
             category: p.category ? String(p.category) : "General",
             organization: String(p.organization ?? res.orgName),
@@ -1206,8 +1992,12 @@ Deno.serve(async (req: Request) => {
         if (res.status !== "online" || res.rows.length === 0) continue;
         let missingEmailCount = 0;
 
+        const custDir = custDirByOrg.get(res.orgCode);
+        const lookup = buildDirectoryLookup(custDir?.rows ?? []);
+
         const rows = res.rows.map((o) => {
-          const buyer = extractBuyer(o);
+          const buyer = resolveBuyerWithDirectory(o, lookup);
+          const resolvedCost = resolveOrderWholesaleCost(o, res.orgCode);
           if (!buyer.email) missingEmailCount += 1;
           return {
             order_number: String(
@@ -1218,7 +2008,8 @@ Deno.serve(async (req: Request) => {
             total: resolveOrderTotal(o),
             subtotal: resolveOrderSubtotal(o),
             delivery_fee: resolveOrderDeliveryFee(o),
-            cost_total: Number(o.cost_total ?? 0),
+            cost_total: resolvedCost.costTotal,
+            cost_source: resolvedCost.costSource,
             status: String(o.status ?? "Processing"),
             organization: String(o.organization ?? res.orgName),
             org_code: res.orgCode,
@@ -1237,7 +2028,6 @@ Deno.serve(async (req: Request) => {
         }
 
         // Only derive customers from orders for orgs that lack an authoritative customer/profile directory (e.g. ORG-1)
-        const custDir = custDirByOrg.get(res.orgCode);
         if (!custDir?.authoritativeCustomers) {
           const orderCustMap = new Map<string, Record<string, unknown>>();
           for (const o of res.rows) {
@@ -1285,6 +2075,30 @@ Deno.serve(async (req: Request) => {
         }
       }
 
+      const ordRowsByOrg = new Map(ordResults.map((o) => [o.orgCode, o.rows]));
+      const retRowsByOrg = new Map(retResults.map((r) => [r.orgCode, r]));
+
+      for (const cfg of ORG_CONFIGS) {
+        const retMeta = retRowsByOrg.get(cfg.orgCode);
+        const ordRows = ordRowsByOrg.get(cfg.orgCode) ?? [];
+        const returnRows = buildOrgReturns(
+          cfg,
+          retMeta?.status === "online" ? retMeta.rows : [],
+          ordRows
+        );
+        if (returnRows.length > 0) {
+          for (let i = 0; i < returnRows.length; i += 250) {
+            const batch = returnRows.slice(i, i + 250);
+            const { error } = await admin
+              .from("returns")
+              .upsert(batch, { onConflict: "org_code,request_number" });
+            if (!error) syncedReturns += batch.length;
+          }
+        }
+      }
+
+      const staffSync = await syncStaffAcrossOrgs(admin);
+
       const orgHealth = prodResults.map(({ slug, label, status, error }) => ({
         slug,
         label,
@@ -1299,7 +2113,9 @@ Deno.serve(async (req: Request) => {
             products: syncedProducts,
             orders: syncedOrders,
             customers: syncedCustomers,
+            returns: syncedReturns,
           },
+          staffSync,
           ordersWithoutEmail,
           orgHealth,
         }),

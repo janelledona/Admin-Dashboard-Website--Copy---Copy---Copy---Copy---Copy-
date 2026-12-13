@@ -7,7 +7,12 @@ import {
   type CsvExportType,
   type GlobalSearchResults,
 } from "@/lib/federatedApi";
-import type { AppNotification, Order } from "@/types/erp";
+import {
+  filterNotificationsByOrg,
+  ORG_META,
+  type AppNotification,
+  type Order,
+} from "@/types/erp";
 
 const PHP = "₱";
 
@@ -44,9 +49,14 @@ export default function AdminQuickTools({
   const [exportsOpen, setExportsOpen] = useState(false);
   const [exportingType, setExportingType] = useState<CsvExportType | null>(null);
 
+  const scopedNotifications = useMemo(
+    () => filterNotificationsByOrg(notifications, selectedOrgSlug),
+    [notifications, selectedOrgSlug]
+  );
+
   const unreadCount = useMemo(
-    () => notifications.filter((n) => !n.read).length,
-    [notifications]
+    () => scopedNotifications.filter((n) => !n.read).length,
+    [scopedNotifications]
   );
 
   // Server-side Supabase .textSearch() with 250ms debounce across ALL organizations
@@ -264,17 +274,17 @@ export default function AdminQuickTools({
                 Notifications
               </span>
               <span className="text-[10px]" style={{ color: "#8888aa" }}>
-                {unreadCount} unread · {notifications.length} total
+                {unreadCount} unread · {scopedNotifications.length} total
               </span>
             </div>
 
-            {notifications.length === 0 ? (
+            {scopedNotifications.length === 0 ? (
               <div className="p-4 text-xs text-center" style={{ color: "#8888aa" }}>
                 You&apos;re all caught up.
               </div>
             ) : (
               <div className="max-h-80 overflow-y-auto">
-                {notifications.slice(0, 12).map((n) => (
+                {scopedNotifications.slice(0, 12).map((n) => (
                   <button
                     key={n.id}
                     onClick={() => {
@@ -286,8 +296,21 @@ export default function AdminQuickTools({
                     style={{ opacity: n.read ? 0.6 : 1 }}
                   >
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-white truncate">
-                        {n.title}
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-medium text-white truncate">
+                          {n.title}
+                        </span>
+                        {n.orgKey && (
+                          <span
+                            className="text-[9px] px-1.5 py-0.5 rounded-full shrink-0 font-semibold"
+                            style={{
+                              background: ORG_META[n.orgKey].bg,
+                              color: ORG_META[n.orgKey].color,
+                            }}
+                          >
+                            {ORG_META[n.orgKey].code}
+                          </span>
+                        )}
                       </div>
                       <div
                         className="text-[10px] mt-0.5 line-clamp-2"

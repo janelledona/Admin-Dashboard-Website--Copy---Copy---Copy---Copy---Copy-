@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useToast } from "@/components/ToastProvider";
 import { useApp } from "@/context/useApp";
+import type { OrgStaffSyncEntry } from "@/lib/federatedApi";
 import {
   ORG_META,
   orgCodeToKey,
@@ -290,11 +291,31 @@ export default function StaffAccountsSection() {
     selectedOrgSlug,
     staffProfiles,
     updateStaffMember,
+    syncStaffAccounts,
   } = useApp();
   const toast = useToast();
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingStaff, setEditingStaff] = useState<ProfileUser | null>(null);
+  const [syncingStaff, setSyncingStaff] = useState(false);
+  const [orgSyncSummary, setOrgSyncSummary] = useState<
+    OrgStaffSyncEntry[] | null
+  >(null);
+
+  async function handleSyncOrgAdmins() {
+    setSyncingStaff(true);
+    const res = await syncStaffAccounts();
+    setSyncingStaff(false);
+    if (!res.ok) {
+      toast.error(res.error ?? "Failed to sync org staff accounts.");
+      return;
+    }
+    setOrgSyncSummary(res.orgs);
+    const totalLinked = res.orgs.reduce((sum, o) => sum + o.connectedCount, 0);
+    toast.success(
+      `Connected ${totalLinked} org staff account(s) across ${res.orgs.filter((o) => !o.error).length} organizations.`
+    );
+  }
 
   const activeOrg = organizations.find((o) => o.slug === selectedOrgSlug);
 
@@ -343,14 +364,25 @@ export default function StaffAccountsSection() {
         </div>
 
         {currentUser?.isSuperAdmin && (
-          <button
-            type="button"
-            onClick={() => setShowAddModal(true)}
-            className="px-4 py-2 rounded-xl text-xs font-bold text-white hover:opacity-90"
-            style={{ background: "linear-gradient(135deg,#8b5cf6,#5b8def)" }}
-          >
-            + Add Staff
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleSyncOrgAdmins()}
+              disabled={syncingStaff}
+              className="px-3.5 py-2 rounded-xl text-xs font-semibold text-white hover:opacity-85 disabled:opacity-50"
+              style={{ background: "#14b8a628", color: "#5eead4", border: "1px solid #14b8a650" }}
+            >
+              {syncingStaff ? "Syncing Orgs…" : "⇄ Sync Org Admins"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAddModal(true)}
+              className="px-4 py-2 rounded-xl text-xs font-bold text-white hover:opacity-90"
+              style={{ background: "linear-gradient(135deg,#8b5cf6,#5b8def)" }}
+            >
+              + Add Staff
+            </button>
+          </div>
         )}
       </div>
 
@@ -419,6 +451,28 @@ export default function StaffAccountsSection() {
                       >
                         {emp.status}
                       </span>
+                      {emp.isSuperAdmin ? (
+                        <span
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                          style={{ background: "#14b8a620", color: "#2dd4bf" }}
+                        >
+                          Connected · All 3 Orgs
+                        </span>
+                      ) : emp.storeUserId ? (
+                        <span
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                          style={{ background: "#10b98120", color: "#34d399" }}
+                        >
+                          Connected · {emp.orgCode ?? "ORG"} Auth
+                        </span>
+                      ) : (
+                        <span
+                          className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                          style={{ background: "#f59e0b20", color: "#fbbf24" }}
+                        >
+                          Pending Org Sync
+                        </span>
+                      )}
                     </div>
                     <div
                       className="text-xs mt-1 truncate"
@@ -427,6 +481,11 @@ export default function StaffAccountsSection() {
                       {emp.isSuperAdmin
                         ? "Super Admin · All Organizations (Global Access)"
                         : `${emp.role === "staff" ? "Staff" : "Org Admin"} · ${emp.orgCode ?? "ORG-1"} (${meta?.label ?? "Unassigned"})`}
+                      {!emp.isSuperAdmin && emp.storeLastSignInAt
+                        ? ` · Store login ${new Date(emp.storeLastSignInAt).toLocaleDateString()}`
+                        : !emp.isSuperAdmin && emp.storeSyncedAt
+                          ? ` · Synced ${new Date(emp.storeSyncedAt).toLocaleDateString()}`
+                          : ""}
                     </div>
                   </div>
 
@@ -485,6 +544,49 @@ export default function StaffAccountsSection() {
           </div>
         </div>
       </div>
+
+      {orgSyncSummary && (
+        <div
+          className="max-w-4xl rounded-2xl p-5"
+          style={{ background: "#1c1c2e", border: "1px solid #2e2e4a" }}
+        >
+          <div className="font-semibold text-sm text-white mb-3">
+            Connected Store Auth Status (Org 1–3)
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {orgSyncSummary.map((item) => (
+              <div
+                key={item.orgCode}
+                className="rounded-xl p-3.5"
+                style={{ background: "#13131f", border: "1px solid #2e2e4a" }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">
+                    {item.orgName}
+                  </span>
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                      item.error
+                        ? "bg-red-500/20 text-red-400"
+                        : "bg-emerald-500/20 text-emerald-400"
+                    }`}
+                  >
+                    {item.error ? "Error" : `${item.connectedCount} Connected`}
+                  </span>
+                </div>
+                <div className="text-[11px] mt-2" style={{ color: "#8888aa" }}>
+                  {item.error
+                    ? item.error
+                    : [
+                        ...item.matchedEmails.map((e) => `Linked: ${e}`),
+                        ...item.provisionedEmails.map((e) => `Provisioned: ${e}`),
+                      ].join(" · ") || "Synced cleanly"}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {showAddModal && (
         <StaffFormModal

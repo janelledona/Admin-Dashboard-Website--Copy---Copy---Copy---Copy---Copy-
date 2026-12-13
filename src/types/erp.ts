@@ -1,6 +1,101 @@
 export type OrgKey = "org-1" | "org-2" | "org-3";
 export type OrgCode = "ORG-1" | "ORG-2" | "ORG-3";
 export type DataSource = "federated" | "central";
+export type CostSource = "store" | "category_estimate";
+
+export const WHOLESALE_COST_RULES: {
+  label: string;
+  orgCode: OrgCode;
+  ratio: number;
+}[] = [
+  { label: "Paper", orgCode: "ORG-1", ratio: 0.62 },
+  { label: "Binding", orgCode: "ORG-1", ratio: 0.6 },
+  { label: "Notebooks", orgCode: "ORG-1", ratio: 0.58 },
+  { label: "Desk Tools", orgCode: "ORG-1", ratio: 0.56 },
+  { label: "Art & Craft", orgCode: "ORG-1", ratio: 0.55 },
+  { label: "Folders", orgCode: "ORG-1", ratio: 0.54 },
+  { label: "Writing", orgCode: "ORG-1", ratio: 0.52 },
+  { label: "Notes & Tabs", orgCode: "ORG-1", ratio: 0.5 },
+  { label: "Televisions", orgCode: "ORG-2", ratio: 0.78 },
+  { label: "Air Conditioners", orgCode: "ORG-2", ratio: 0.76 },
+  { label: "Refrigerators", orgCode: "ORG-2", ratio: 0.75 },
+  { label: "Washing Machines", orgCode: "ORG-2", ratio: 0.74 },
+  { label: "Kitchen Appliances", orgCode: "ORG-2", ratio: 0.68 },
+  { label: "Electric Fans", orgCode: "ORG-2", ratio: 0.65 },
+  { label: "Uniforms & Fabrics", orgCode: "ORG-3", ratio: 0.6 },
+];
+
+export function getWholesaleCostRatio(
+  category?: string | null,
+  orgCode?: string | null
+): number {
+  const cat = (category ?? "").trim().toLowerCase();
+  const code = (orgCode ?? "").trim().toUpperCase();
+  if (cat.includes("television") || cat === "tv") return 0.78;
+  if (cat.includes("air condition") || cat.includes("aircon")) return 0.76;
+  if (cat.includes("refrigerator") || cat.includes("fridge")) return 0.75;
+  if (cat.includes("washing")) return 0.74;
+  if (cat.includes("kitchen")) return 0.68;
+  if (cat.includes("fan")) return 0.65;
+  if (cat.includes("paper")) return 0.62;
+  if (cat.includes("bind")) return 0.6;
+  if (cat.includes("notebook")) return 0.58;
+  if (cat.includes("desk") || cat.includes("tool")) return 0.56;
+  if (cat.includes("art") || cat.includes("craft")) return 0.55;
+  if (cat.includes("folder")) return 0.54;
+  if (cat.includes("writ") || cat.includes("pen")) return 0.52;
+  if (cat.includes("note") || cat.includes("tab")) return 0.5;
+  if (code === "ORG-2") return 0.74;
+  if (code === "ORG-1") return 0.57;
+  return 0.6;
+}
+
+export function resolveProductCost(product: {
+  cost?: number | null;
+  price?: number | null;
+  category?: string | null;
+  orgCode?: string | null;
+  costSource?: CostSource;
+}): { cost: number; costSource: CostSource } {
+  const rawCost = Number(product.cost ?? 0);
+  if (rawCost > 0) {
+    return {
+      cost: Math.round(rawCost * 100) / 100,
+      costSource: product.costSource ?? "store",
+    };
+  }
+  const price = Number(product.price ?? 0);
+  const ratio = getWholesaleCostRatio(product.category, product.orgCode);
+  return {
+    cost: Math.round(price * ratio * 100) / 100,
+    costSource: "category_estimate",
+  };
+}
+
+export function resolveOrderCost(order: {
+  costTotal?: number | null;
+  total?: number | null;
+  subtotal?: number | null;
+  orgCode?: string | null;
+  costSource?: CostSource;
+}): { cost: number; costSource: CostSource } {
+  const rawCost = Number(order.costTotal ?? 0);
+  if (rawCost > 0) {
+    return {
+      cost: Math.round(rawCost * 100) / 100,
+      costSource: order.costSource ?? "store",
+    };
+  }
+  const basis =
+    order.subtotal !== undefined && order.subtotal !== null
+      ? Number(order.subtotal)
+      : Number(order.total ?? 0);
+  const ratio = getWholesaleCostRatio(null, order.orgCode);
+  return {
+    cost: Math.round(basis * ratio * 100) / 100,
+    costSource: "category_estimate",
+  };
+}
 
 export type OrderStatus =
   | "Placed"
@@ -168,6 +263,9 @@ export interface ProfileUser {
   status: StaffStatus;
   avatar: string;
   twoFactorEnabled?: boolean;
+  storeUserId?: string | null;
+  storeSyncedAt?: string | null;
+  storeLastSignInAt?: string | null;
   createdAt?: string;
 }
 
@@ -177,6 +275,7 @@ export interface Product {
   sku: string;
   price: number;
   cost: number;
+  costSource?: CostSource;
   stock: number;
   reorderLevel: number;
   warehouse: string;
@@ -205,6 +304,7 @@ export interface Order {
   subtotal?: number;
   deliveryFee?: number;
   costTotal: number;
+  costSource?: CostSource;
   status: OrderStatus;
   organization: string;
   orgKey: OrgKey;
@@ -301,6 +401,7 @@ export interface PurchaseOrder {
 
 export interface ReturnRequest {
   id: string;
+  requestNumber?: string;
   orderId: string;
   customerName: string;
   date: string;
@@ -309,6 +410,7 @@ export interface ReturnRequest {
   status: "Requested" | "Approved" | "Refunded" | "Rejected";
   restocked: boolean;
   orgKey?: OrgKey;
+  orgCode?: OrgCode;
 }
 
 export interface AuditLog {
@@ -349,6 +451,8 @@ export interface AppSettings {
   employeeActivityAlerts: boolean;
   compactLayout: boolean;
   showStoreBadges: boolean;
+  lowStockThreshold: number;
+  defaultDateRange: DateRangePreset;
 }
 
 export type DateRangePreset =
@@ -447,27 +551,55 @@ export interface AppNotification {
   createdAt: string;
   read: boolean;
   orgKey?: OrgKey;
+  orgCode?: OrgCode;
+  organization?: string;
   orgSlug?: string;
+}
+
+/**
+ * Filter notifications by selected organization slug; global alerts (no orgKey) remain visible.
+ */
+export function filterNotificationsByOrg(
+  items: AppNotification[],
+  orgFilter: string
+): AppNotification[] {
+  const trimmed = orgFilter.trim().toLowerCase();
+  if (!trimmed || trimmed === "all") return items;
+  const targetKey = normalizeOrgKey(trimmed);
+  return items.filter((n) => !n.orgKey || n.orgKey === targetKey);
 }
 
 export function mergeCustomersWithOrders(
   dbCustomers: Customer[],
   orders: Order[]
 ): Customer[] {
+  const fold = (s: string) =>
+    s
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .trim()
+      .toLowerCase();
+
   const map = new Map<string, Customer>();
+  const nameMap = new Map<string, Customer>();
 
   dbCustomers.forEach((c) => {
     const codeKey =
       c.orgCode ??
       (c.organization ? orgKeyToCode(normalizeOrgKey(c.organization)) : "ORG-1");
     const key = `${codeKey}::${c.email.trim().toLowerCase() || c.id}`;
-    map.set(key, {
+    const entry: Customer = {
       ...c,
       orgCode: codeKey,
       totalSpent: 0,
       orderCount: 0,
       orgKeys: c.organization ? [normalizeOrgKey(c.organization)] : [...c.orgKeys],
-    });
+    };
+    map.set(key, entry);
+    const nm = fold(c.name || "");
+    if (nm.length >= 3) {
+      nameMap.set(`${codeKey}::${nm}`, entry);
+    }
   });
 
   orders.forEach((order) => {
@@ -476,7 +608,11 @@ export function mergeCustomersWithOrders(
     const codeKey = order.orgCode || orgKeyToCode(order.orgKey);
     const key = `${codeKey}::${email || name.toLowerCase()}`;
 
-    const existing = map.get(key);
+    const existing =
+      map.get(key) ??
+      (name && name !== "Customer" && name !== "Unknown Customer"
+        ? nameMap.get(`${codeKey}::${fold(name)}`)
+        : undefined);
     const countsTowardSpend = order.status !== "Cancelled";
 
     // Attach order spend/counts only to real/synced customers in public.customers;
