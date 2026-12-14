@@ -219,6 +219,58 @@ function isSeedOrUnknownEmail(email: string): boolean {
   );
 }
 
+const SETTINGS_CACHE_TTL_MS = 60_000;
+let cachedSettings: {
+  orderAlertsEnabled: boolean;
+  lowStockAlertsEnabled: boolean;
+  returnAlertsEnabled: boolean;
+  lowStockThreshold: number;
+  expiresAt: number;
+} | null = null;
+let pendingSettingsFetch: Promise<{
+  orderAlertsEnabled: boolean;
+  lowStockAlertsEnabled: boolean;
+  returnAlertsEnabled: boolean;
+  lowStockThreshold: number;
+}> | null = null;
+
+async function getAlertSettings(admin: ReturnType<typeof createClient>) {
+  const now = Date.now();
+  if (cachedSettings && now < cachedSettings.expiresAt) {
+    return cachedSettings;
+  }
+  if (!pendingSettingsFetch) {
+    pendingSettingsFetch = (async () => {
+      try {
+        const { data: settingsRow } = await admin
+          .from("settings")
+          .select("order_alerts, low_stock_alerts, return_alerts, low_stock_threshold")
+          .eq("id", 1)
+          .maybeSingle();
+        const resolved = {
+          orderAlertsEnabled: settingsRow?.order_alerts ?? true,
+          lowStockAlertsEnabled: settingsRow?.low_stock_alerts ?? true,
+          returnAlertsEnabled: settingsRow?.return_alerts ?? true,
+          lowStockThreshold: Number(settingsRow?.low_stock_threshold ?? 5) || 5,
+          expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS,
+        };
+        cachedSettings = resolved;
+        return resolved;
+      } catch {
+        return {
+          orderAlertsEnabled: true,
+          lowStockAlertsEnabled: true,
+          returnAlertsEnabled: true,
+          lowStockThreshold: 5,
+        };
+      } finally {
+        pendingSettingsFetch = null;
+      }
+    })();
+  }
+  return pendingSettingsFetch;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -277,15 +329,12 @@ Deno.serve(async (req: Request) => {
     const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
     const admin = createClient(supabaseUrl, serviceKey);
 
-    const { data: settingsRow } = await admin
-      .from("settings")
-      .select("order_alerts, low_stock_alerts, return_alerts, low_stock_threshold")
-      .eq("id", 1)
-      .maybeSingle();
-    const orderAlertsEnabled = settingsRow?.order_alerts ?? true;
-    const lowStockAlertsEnabled = settingsRow?.low_stock_alerts ?? true;
-    const returnAlertsEnabled = settingsRow?.return_alerts ?? true;
-    const lowStockThreshold = Number(settingsRow?.low_stock_threshold ?? 5) || 5;
+    const {
+      orderAlertsEnabled,
+      lowStockAlertsEnabled,
+      returnAlertsEnabled,
+      lowStockThreshold,
+    } = await getAlertSettings(admin);
 
     if (table === "orders") {
       const orderNumber = String(

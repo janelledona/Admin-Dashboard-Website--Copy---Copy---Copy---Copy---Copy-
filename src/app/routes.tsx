@@ -1,14 +1,28 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { createBrowserRouter, Navigate, Outlet } from "react-router";
 import { useApp } from "@/context/useApp";
 import LoginPage from "@/pages/Login";
 
 const SuperAdmin = lazy(() => import("@/pages/SuperAdmin"));
 
-function AuthLoadingScreen({ label = "Restoring Supabase session…" }: { label?: string }) {
+function AuthLoadingScreen({
+  label = "Restoring Supabase session…",
+  onSkip,
+}: {
+  label?: string;
+  onSkip?: () => void;
+}) {
+  const [slow, setSlow] = useState(false);
+
+  useEffect(() => {
+    if (!onSkip) return;
+    const t = window.setTimeout(() => setSlow(true), 3000);
+    return () => window.clearTimeout(t);
+  }, [onSkip]);
+
   return (
     <div
-      className="min-h-screen flex flex-col items-center justify-center gap-3"
+      className="min-h-screen flex flex-col items-center justify-center gap-3 px-4 text-center"
       style={{ background: "#13131f", fontFamily: "'Inter', sans-serif" }}
     >
       <div
@@ -20,13 +34,26 @@ function AuthLoadingScreen({ label = "Restoring Supabase session…" }: { label?
       <p className="text-xs" style={{ color: "#8888aa" }}>
         {label}
       </p>
+      {slow && onSkip && (
+        <button
+          type="button"
+          onClick={onSkip}
+          className="mt-2 px-3 py-1.5 rounded-lg text-xs font-medium text-white transition-opacity hover:opacity-90 cursor-pointer"
+          style={{
+            background: "rgba(139, 92, 246, 0.2)",
+            border: "1px solid rgba(139, 92, 246, 0.45)",
+          }}
+        >
+          Taking too long? Go to Sign In
+        </button>
+      )}
     </div>
   );
 }
 
 function LoginRoute() {
-  const { currentUser, authLoading } = useApp();
-  if (authLoading) return <AuthLoadingScreen />;
+  const { currentUser, authLoading, skipAuthRestore } = useApp();
+  if (authLoading) return <AuthLoadingScreen onSkip={skipAuthRestore} />;
   if (currentUser?.role === "superadmin") {
     return <Navigate to="/admin" replace />;
   }
@@ -34,8 +61,8 @@ function LoginRoute() {
 }
 
 function RequireSuperAdmin() {
-  const { currentUser, authLoading } = useApp();
-  if (authLoading) return <AuthLoadingScreen />;
+  const { currentUser, authLoading, skipAuthRestore } = useApp();
+  if (authLoading) return <AuthLoadingScreen onSkip={skipAuthRestore} />;
   if (!currentUser || currentUser.role !== "superadmin") {
     return <Navigate to="/login" replace />;
   }
@@ -47,8 +74,8 @@ function RequireSuperAdmin() {
 }
 
 function HomeRedirect() {
-  const { currentUser, authLoading } = useApp();
-  if (authLoading) return <AuthLoadingScreen />;
+  const { currentUser, authLoading, skipAuthRestore } = useApp();
+  if (authLoading) return <AuthLoadingScreen onSkip={skipAuthRestore} />;
   return (
     <Navigate
       to={currentUser?.role === "superadmin" ? "/admin" : "/login"}

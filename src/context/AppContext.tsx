@@ -111,6 +111,7 @@ export interface AppState {
   currentUser: ProfileUser | null;
   authLoading: boolean;
   authError: string | null;
+  skipAuthRestore: () => void;
 
   signIn: (
     email: string,
@@ -315,28 +316,84 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // REAL SUPABASE AUTH SESSION LISTENER
   // ===========================================================================
 
+  const AUTH_RESTORE_TIMEOUT_MS = 7000;
+
+  function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error(message)), ms);
+      promise
+        .then((val) => {
+          window.clearTimeout(timer);
+          resolve(val);
+        })
+        .catch((err) => {
+          window.clearTimeout(timer);
+          reject(err);
+        });
+    });
+  }
+
+  const skipAuthRestore = useCallback(() => {
+    setCurrentUser(null);
+    setAuthLoading(false);
+    setAuthError(
+      "Session restore was skipped. Please sign in once Supabase is responsive."
+    );
+    void supabase.auth.signOut({ scope: "local" }).catch(() => undefined);
+  }, []);
+
   const hydrateSession = useCallback(async (userId: string, email?: string) => {
-    const { profile, error } = await fetchUserProfile(userId, email);
-    if (error || !profile) {
+    try {
+      const { profile, error } = await withTimeout(
+        fetchUserProfile(userId, email),
+        AUTH_RESTORE_TIMEOUT_MS,
+        "Timed out loading your Super Admin profile from Supabase."
+      );
+      if (error || !profile) {
+        setCurrentUser(null);
+        setAuthError(error ?? "Unable to load your Super Admin profile.");
+        return null;
+      }
+      setAuthError(null);
+      setCurrentUser(profile);
+      setSelectedOrgSlug("all");
+      return profile;
+    } catch (err) {
       setCurrentUser(null);
-      setAuthError(error ?? "Unable to load your Super Admin profile.");
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to Supabase to restore your session."
+      );
       return null;
     }
-    setAuthError(null);
-    setCurrentUser(profile);
-    setSelectedOrgSlug("all");
-    return profile;
   }, []);
 
   useEffect(() => {
     let active = true;
+    let initSettled = false;
+
+    // Safety net: never leave the user trapped on "Restoring Supabase session…"
+    const safetyTimer = window.setTimeout(() => {
+      if (active && !initSettled) {
+        initSettled = true;
+        setAuthLoading(false);
+        setAuthError(
+          "Supabase is taking too long to respond (possible database timeout). Please try again shortly."
+        );
+      }
+    }, AUTH_RESTORE_TIMEOUT_MS + 1000);
 
     async function initAuth() {
       setAuthLoading(true);
       try {
         const {
           data: { session },
-        } = await supabase.auth.getSession();
+        } = await withTimeout(
+          supabase.auth.getSession(),
+          AUTH_RESTORE_TIMEOUT_MS,
+          "Timed out connecting to Supabase Auth. Please try signing in again."
+        );
 
         if (!active) return;
 
@@ -353,7 +410,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           );
         }
       } finally {
-        if (active) setAuthLoading(false);
+        if (active) {
+          initSettled = true;
+          window.clearTimeout(safetyTimer);
+          setAuthLoading(false);
+        }
       }
     }
 
@@ -382,9 +443,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (
-        event === "SIGNED_IN" ||
-        event === "TOKEN_REFRESHED" ||
-        event === "USER_UPDATED"
+        initSettled &&
+        (event === "SIGNED_IN" ||
+          event === "TOKEN_REFRESHED" ||
+          event === "USER_UPDATED")
       ) {
         void hydrateSession(
           session.user.id,
@@ -397,6 +459,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     return () => {
       active = false;
+      window.clearTimeout(safetyTimer);
       subscription.unsubscribe();
     };
   }, [hydrateSession]);
@@ -990,6 +1053,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         currentUser,
         authLoading,
         authError,
+        skipAuthRestore,
         signIn,
         logout,
         organizations,
