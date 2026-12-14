@@ -420,6 +420,7 @@ Deno.serve(async (req: Request) => {
           discount_amount: discountAmount,
           payment_status: paymentStatus,
           payment_method: paymentMethod,
+          notes: typeof record.notes === "string" && record.notes.trim() ? record.notes.trim() : null,
           cost_total: costTotal,
           cost_source: costSource,
           status,
