@@ -1,9 +1,10 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { createBrowserRouter, Navigate, Outlet } from "react-router";
 import { useApp } from "@/context/useApp";
+import { lazyWithReload } from "@/lib/lazyWithReload";
 import LoginPage from "@/pages/Login";
 
-const SuperAdmin = lazy(() => import("@/pages/SuperAdmin"));
+const SuperAdmin = lazyWithReload(() => import("@/pages/SuperAdmin"));
 
 function AuthLoadingScreen({
   label = "Restoring Supabase session…",

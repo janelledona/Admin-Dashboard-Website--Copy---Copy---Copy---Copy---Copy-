@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { isChunkLoadError } from "@/lib/lazyWithReload";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -36,6 +37,10 @@ export class ErrorBoundary extends Component<
   }
 
   handleReset = () => {
+    if (isChunkLoadError(this.state.message)) {
+      window.location.reload();
+      return;
+    }
     this.setState({ hasError: false, message: "" });
     this.props.onRetry?.();
   };
@@ -44,6 +49,8 @@ export class ErrorBoundary extends Component<
     if (!this.state.hasError) {
       return this.props.children;
     }
+
+    const chunkError = isChunkLoadError(this.state.message);
 
     return (
       <div
@@ -63,12 +70,16 @@ export class ErrorBoundary extends Component<
           </span>
           <div>
             <div className="text-sm font-semibold text-white">
-              {this.props.section
-                ? `${this.props.section} encountered an error`
-                : "Something went wrong"}
+              {chunkError
+                ? "Dashboard update available"
+                : this.props.section
+                  ? `${this.props.section} encountered an error`
+                  : "Something went wrong"}
             </div>
             <div className="text-xs mt-0.5" style={{ color: "#8888aa" }}>
-              Other sections of the dashboard remain available.
+              {chunkError
+                ? "A newer version was deployed while this tab was open. Reload to load the latest modules."
+                : "Other sections of the dashboard remain available."}
             </div>
           </div>
         </div>
@@ -86,7 +97,7 @@ export class ErrorBoundary extends Component<
             className="px-4 py-2 rounded-xl text-xs font-semibold text-white hover:opacity-90"
             style={{ background: "#8b5cf6" }}
           >
-            Retry Section
+            {chunkError ? "Reload Dashboard" : "Retry Section"}
           </button>
         </div>
       </div>

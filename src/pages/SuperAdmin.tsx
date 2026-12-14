@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import AdminQuickTools from "@/components/AdminQuickTools";
 import ErrorBoundary from "@/components/ErrorBoundary";
@@ -20,6 +20,7 @@ import {
   TableSkeleton,
 } from "@/components/Skeletons";
 import { useApp } from "@/context/useApp";
+import { lazyWithReload } from "@/lib/lazyWithReload";
 import {
   filterNotificationsByOrg,
   getDailySalesSeries,
@@ -40,15 +41,15 @@ import {
   type OrgKey,
 } from "@/types/erp";
 
-const OverviewCharts = lazy(() => import("@/components/OverviewCharts"));
-const AdminTools = lazy(() => import("@/pages/AdminTools"));
-const TransactionLedgerSection = lazy(
+const OverviewCharts = lazyWithReload(() => import("@/components/OverviewCharts"));
+const AdminTools = lazyWithReload(() => import("@/pages/AdminTools"));
+const TransactionLedgerSection = lazyWithReload(
   () => import("@/components/TransactionLedgerSection")
 );
-const StaffAccountsSection = lazy(
+const StaffAccountsSection = lazyWithReload(
   () => import("@/components/StaffAccountsSection")
 );
-const SettingsSection = lazy(() => import("@/components/SettingsSection"));
+const SettingsSection = lazyWithReload(() => import("@/components/SettingsSection"));
 
 const PHP = String.fromCharCode(0x20b1);
 
