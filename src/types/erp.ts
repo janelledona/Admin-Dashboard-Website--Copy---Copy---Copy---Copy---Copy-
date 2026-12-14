@@ -105,7 +105,88 @@ export type OrderStatus =
   | "In Transit"
   | "Out for Delivery"
   | "Delivered"
+  | "Returned / Refunded"
   | "Cancelled";
+
+export function isRevenueExcludedStatus(
+  status?: OrderStatus | string | null
+): boolean {
+  const s = (status ?? "").trim().toLowerCase();
+  return (
+    s === "cancelled" ||
+    s === "canceled" ||
+    s === "returned / refunded" ||
+    s.includes("return") ||
+    s.includes("refund")
+  );
+}
+
+export function isOrderCountedForRevenue(order: {
+  orgCode?: OrgCode | string | null;
+  status?: OrderStatus | string | null;
+  paymentStatus?: string | null;
+  paymentMethod?: string | null;
+}): boolean {
+  if (isRevenueExcludedStatus(order.status)) return false;
+  if (String(order.orgCode ?? "").toUpperCase() !== "ORG-3") return true;
+
+  const statusLower = String(order.status ?? "").trim().toLowerCase();
+  if (
+    statusLower === "placed" ||
+    statusLower === "pending" ||
+    statusLower === "to pay" ||
+    statusLower === "unpaid"
+  ) {
+    return false;
+  }
+
+  const payStatus = String(order.paymentStatus ?? "").trim().toLowerCase();
+  const payMethod = String(order.paymentMethod ?? "").trim().toLowerCase();
+  if (!payStatus && !payMethod) return true;
+
+  if (
+    payStatus === "paid" ||
+    payStatus === "verified" ||
+    payStatus === "payment_verified" ||
+    payStatus === "payment-verified" ||
+    payStatus === "settled" ||
+    payStatus === "completed" ||
+    payStatus === "succeeded"
+  ) {
+    return true;
+  }
+
+  if (
+    !payStatus &&
+    payMethod &&
+    payMethod !== "cod" &&
+    payMethod !== "cash on delivery" &&
+    payMethod !== "cash_on_delivery"
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function getOrderRevenueAmount(order: {
+  orgCode?: OrgCode | string | null;
+  total?: number | null;
+  subtotal?: number | null;
+  deliveryFee?: number | null;
+  discountAmount?: number | null;
+}): number {
+  const total = Number(order.total ?? 0) || 0;
+  if (String(order.orgCode ?? "").toUpperCase() === "ORG-3") {
+    if (total > 0) {
+      return Math.max(0, total - (Number(order.deliveryFee ?? 0) || 0));
+    }
+    const sub = Number(order.subtotal ?? 0) || 0;
+    const disc = Number(order.discountAmount ?? 0) || 0;
+    return Math.max(0, sub - disc);
+  }
+  return total;
+}
 
 export const ORDER_STAGES: OrderStatus[] = [
   "Placed",
@@ -303,6 +384,9 @@ export interface Order {
   total: number;
   subtotal?: number;
   deliveryFee?: number;
+  discountAmount?: number;
+  paymentStatus?: string;
+  paymentMethod?: string;
   costTotal: number;
   costSource?: CostSource;
   status: OrderStatus;
@@ -513,10 +597,10 @@ export function getDailySalesSeries(
   const map = new Map<string, { revenue: number; profit: number }>();
 
   orders.forEach((o) => {
-    if (o.status === "Cancelled") return;
+    if (!isOrderCountedForRevenue(o)) return;
     const d = (o.date || o.createdAt?.slice(0, 10) || "").slice(0, 10);
     if (!d) return;
-    const rev = Number(o.total) || 0;
+    const rev = getOrderRevenueAmount(o);
     const cost = Number(o.costTotal) || 0;
     const cur = map.get(d) ?? { revenue: 0, profit: 0 };
     cur.revenue += rev;
@@ -613,13 +697,13 @@ export function mergeCustomersWithOrders(
       (name && name !== "Customer" && name !== "Unknown Customer"
         ? nameMap.get(`${codeKey}::${fold(name)}`)
         : undefined);
-    const countsTowardSpend = order.status !== "Cancelled";
+    const countsTowardSpend = isOrderCountedForRevenue(order);
 
     // Attach order spend/counts only to real/synced customers in public.customers;
     // do not invent synthetic customers from unverified/seeded order emails.
     if (existing) {
       if (countsTowardSpend) {
-        existing.totalSpent += Number(order.total) || 0;
+        existing.totalSpent += getOrderRevenueAmount(order);
         existing.orderCount += 1;
       }
       if (!existing.orgKeys.includes(order.orgKey)) {
@@ -640,10 +724,10 @@ export function buildOrderMilestones(
   date: string
 ): OrderMilestone[] {
   const cleanDate = date || new Date().toISOString().slice(0, 10);
-  if (status === "Cancelled") {
+  if (status === "Cancelled" || status === "Returned / Refunded") {
     return [
       { stage: "Placed", timestamp: cleanDate },
-      { stage: "Cancelled", timestamp: cleanDate },
+      { stage: status, timestamp: cleanDate },
     ];
   }
   const idx = ORDER_STAGES.indexOf(status);
@@ -657,9 +741,14 @@ export function buildOrderMilestones(
 export function normalizeOrderStatus(raw?: string | null): OrderStatus {
   const value = (raw ?? "").trim().toLowerCase();
   if (value === "cancelled" || value === "canceled") return "Cancelled";
-  const matched = [...ORDER_STAGES, "Cancelled" as OrderStatus].find(
-    (s) => s.toLowerCase() === value
-  );
+  if (value.includes("return") || value.includes("refund")) {
+    return "Returned / Refunded";
+  }
+  const matched = [
+    ...ORDER_STAGES,
+    "Returned / Refunded" as OrderStatus,
+    "Cancelled" as OrderStatus,
+  ].find((s) => s.toLowerCase() === value);
   if (matched) return matched;
   if (value === "completed" || value === "complete" || value === "delivered") {
     return "Delivered";

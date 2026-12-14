@@ -4,6 +4,8 @@ import { useToast } from "@/components/ToastProvider";
 import ModalForm from "@/components/ModalForm";
 import { downloadServerCsv } from "@/lib/federatedApi";
 import {
+  getOrderRevenueAmount,
+  isOrderCountedForRevenue,
   ORG_META,
   orgKeyToCode,
   resolveOrderCost,
@@ -114,8 +116,8 @@ export default function AdminTools({
     updateEmployeeSecurity,
   } = useApp();
 
-  const activeOrders = orders.filter((o) => o.status !== "Cancelled");
-  const revenue = activeOrders.reduce((sum, o) => sum + o.total, 0);
+  const activeOrders = orders.filter((o) => isOrderCountedForRevenue(o));
+  const revenue = activeOrders.reduce((sum, o) => sum + getOrderRevenueAmount(o), 0);
 
   const resolvedOrderCosts = activeOrders.map((o) => resolveOrderCost(o));
   const actualCost = resolvedOrderCosts.reduce((sum, c) => sum + c.cost, 0);
@@ -438,7 +440,7 @@ export default function AdminTools({
         ) {
           return null;
         }
-        const orgRev = orgActive.reduce((s, o) => s + o.total, 0);
+        const orgRev = orgActive.reduce((s, o) => s + getOrderRevenueAmount(o), 0);
         const orgCosts = orgActive.map((o) => resolveOrderCost(o));
         const orgCogs = orgCosts.reduce((s, c) => s + c.cost, 0);
         const orgProfit = orgRev - orgCogs;

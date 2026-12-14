@@ -191,6 +191,28 @@ function mapOrderRow(
         : row.shipping_fee !== undefined && row.shipping_fee !== null
           ? Number(row.shipping_fee)
           : undefined,
+    discountAmount:
+      row.discount_amount !== undefined && row.discount_amount !== null
+        ? Number(row.discount_amount)
+        : row.discount !== undefined && row.discount !== null
+          ? Number(row.discount)
+          : undefined,
+    paymentStatus:
+      typeof row.payment_status === "string" && row.payment_status.trim()
+        ? row.payment_status.trim()
+        : typeof row.paymentStatus === "string" && row.paymentStatus.trim()
+          ? row.paymentStatus.trim()
+          : row.is_paid === true
+            ? "paid"
+            : row.is_paid === false
+              ? "unpaid"
+              : undefined,
+    paymentMethod:
+      typeof row.payment_method === "string" && row.payment_method.trim()
+        ? row.payment_method.trim()
+        : typeof row.paymentMethod === "string" && row.paymentMethod.trim()
+          ? row.paymentMethod.trim()
+          : undefined,
     costTotal: resolvedCost.cost,
     costSource: resolvedCost.costSource,
     status,

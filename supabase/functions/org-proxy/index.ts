@@ -238,6 +238,35 @@ function resolveOrderSubtotal(row: Record<string, unknown>): number {
   return Math.max(0, Math.round((total - fee) * 100) / 100);
 }
 
+function resolveOrderDiscount(row: Record<string, unknown>): number {
+  const raw =
+    row.discount_amount ??
+    row.discount ??
+    row.voucher_discount ??
+    row.promo_discount ??
+    0;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+}
+
+function resolveOrderPaymentStatus(row: Record<string, unknown>): string | null {
+  for (const key of ["payment_status", "paymentStatus", "pay_status"]) {
+    const val = row[key];
+    if (typeof val === "string" && val.trim()) return val.trim().toLowerCase();
+  }
+  if (row.is_paid === true) return "paid";
+  if (row.is_paid === false) return "unpaid";
+  return null;
+}
+
+function resolveOrderPaymentMethod(row: Record<string, unknown>): string | null {
+  for (const key of ["payment_method", "paymentMethod", "method", "gateway"]) {
+    const val = row[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return null;
+}
+
 function getWholesaleCostRatio(
   category?: string | null,
   orgCode?: string | null
@@ -1608,6 +1637,9 @@ async function fetchOrgResource(
               total,
               subtotal: resolveOrderSubtotal(row),
               delivery_fee: resolveOrderDeliveryFee(row),
+              discount_amount: resolveOrderDiscount(row),
+              payment_status: resolveOrderPaymentStatus(row),
+              payment_method: resolveOrderPaymentMethod(row),
               cost_total: resolvedCost.costTotal,
               cost_source: resolvedCost.costSource,
               date: normalizeIsoDate(row.date, row.created_at),
@@ -2043,6 +2075,9 @@ Deno.serve(async (req: Request) => {
             total: resolveOrderTotal(o),
             subtotal: resolveOrderSubtotal(o),
             delivery_fee: resolveOrderDeliveryFee(o),
+            discount_amount: resolveOrderDiscount(o),
+            payment_status: resolveOrderPaymentStatus(o),
+            payment_method: resolveOrderPaymentMethod(o),
             cost_total: resolvedCost.costTotal,
             cost_source: resolvedCost.costSource,
             status: String(o.status ?? "Processing"),

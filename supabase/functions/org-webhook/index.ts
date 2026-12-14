@@ -130,6 +130,35 @@ function resolveOrderSubtotal(row: Record<string, unknown>): number {
   return Math.max(0, Math.round((total - fee) * 100) / 100);
 }
 
+function resolveOrderDiscount(row: Record<string, unknown>): number {
+  const raw =
+    row.discount_amount ??
+    row.discount ??
+    row.voucher_discount ??
+    row.promo_discount ??
+    0;
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+}
+
+function resolveOrderPaymentStatus(row: Record<string, unknown>): string | null {
+  for (const key of ["payment_status", "paymentStatus", "pay_status"]) {
+    const val = row[key];
+    if (typeof val === "string" && val.trim()) return val.trim().toLowerCase();
+  }
+  if (row.is_paid === true) return "paid";
+  if (row.is_paid === false) return "unpaid";
+  return null;
+}
+
+function resolveOrderPaymentMethod(row: Record<string, unknown>): string | null {
+  for (const key of ["payment_method", "paymentMethod", "method", "gateway"]) {
+    const val = row[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return null;
+}
+
 function getWholesaleCostRatio(
   category?: string | null,
   orgCode?: string | null
@@ -368,6 +397,9 @@ Deno.serve(async (req: Request) => {
       const total = resolveOrderTotal(record);
       const subtotal = resolveOrderSubtotal(record);
       const deliveryFee = resolveOrderDeliveryFee(record);
+      const discountAmount = resolveOrderDiscount(record);
+      const paymentStatus = resolveOrderPaymentStatus(record);
+      const paymentMethod = resolveOrderPaymentMethod(record);
       const rawCostTotal = Number(record.cost_total ?? 0);
       const hasStoreCost = Number.isFinite(rawCostTotal) && rawCostTotal > 0;
       const costTotal = hasStoreCost
@@ -385,6 +417,9 @@ Deno.serve(async (req: Request) => {
           total,
           subtotal,
           delivery_fee: deliveryFee,
+          discount_amount: discountAmount,
+          payment_status: paymentStatus,
+          payment_method: paymentMethod,
           cost_total: costTotal,
           cost_source: costSource,
           status,

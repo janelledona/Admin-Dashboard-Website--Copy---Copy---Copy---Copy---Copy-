@@ -24,6 +24,8 @@ import {
   filterNotificationsByOrg,
   getDailySalesSeries,
   getInitials,
+  getOrderRevenueAmount,
+  isOrderCountedForRevenue,
   ORDER_STAGES,
   ORG_META,
   orgCodeToKey,
@@ -113,9 +115,12 @@ function OrderTimeline({
         <div className="flex flex-col gap-0 mb-5">
           {stages.map((stage, i) => {
             const milestone = order.milestones.find((m) => m.stage === stage);
-            const isDone = order.status !== "Cancelled" && currentIdx >= i;
+            const isClosedException =
+              order.status === "Cancelled" ||
+              order.status === "Returned / Refunded";
+            const isDone = !isClosedException && currentIdx >= i;
             const isCurrent = order.status === stage;
-            if (order.status === "Cancelled" && !milestone) return null;
+            if (isClosedException && !milestone) return null;
             return (
               <div key={stage} className="flex items-start gap-3">
                 <div className="flex flex-col items-center">
@@ -162,14 +167,27 @@ function OrderTimeline({
             );
           })}
 
-          {order.status === "Cancelled" && (
+          {(order.status === "Cancelled" ||
+            order.status === "Returned / Refunded") && (
             <div className="flex items-start gap-3">
-              <div className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 bg-red-500/20 text-red-400">
-                ✕
+              <div
+                className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
+                  order.status === "Cancelled"
+                    ? "bg-red-500/20 text-red-400"
+                    : "bg-amber-500/20 text-amber-400"
+                }`}
+              >
+                {order.status === "Cancelled" ? "✕" : "↺"}
               </div>
               <div className="pb-2">
-                <div className="text-sm font-semibold text-red-400">
-                  Cancelled
+                <div
+                  className={`text-sm font-semibold ${
+                    order.status === "Cancelled"
+                      ? "text-red-400"
+                      : "text-amber-400"
+                  }`}
+                >
+                  {order.status}
                 </div>
                 <div className="text-xs mt-0.5" style={{ color: "#8888aa" }}>
                   {order.date}
@@ -259,15 +277,15 @@ function CustomerProfileModal({
   );
 
   const totalSpent = custOrders
-    .filter((o) => o.status !== "Cancelled")
-    .reduce((s, o) => s + o.total, 0);
+    .filter((o) => isOrderCountedForRevenue(o))
+    .reduce((s, o) => s + getOrderRevenueAmount(o), 0);
 
   const orgBreakdown = (["org-1", "org-2", "org-3"] as OrgKey[])
     .map((k) => ({
       orgKey: k,
       spent: custOrders
-        .filter((o) => o.orgKey === k && o.status !== "Cancelled")
-        .reduce((s, o) => s + o.total, 0),
+        .filter((o) => o.orgKey === k && isOrderCountedForRevenue(o))
+        .reduce((s, o) => s + getOrderRevenueAmount(o), 0),
     }))
     .filter((d) => d.spent > 0);
 
@@ -279,6 +297,7 @@ function CustomerProfileModal({
     "In Transit": "text-orange-400",
     "Out for Delivery": "text-amber-400",
     Delivered: "text-emerald-400",
+    "Returned / Refunded": "text-amber-400",
     Cancelled: "text-red-400",
   };
 
@@ -827,10 +846,10 @@ export default function SuperAdmin() {
     : null;
 
   const useDbOverview = datePreset === "all" && realTotals !== null;
-  const fallbackActiveOrders = orders.filter((o) => o.status !== "Cancelled");
+  const fallbackActiveOrders = orders.filter((o) => isOrderCountedForRevenue(o));
   const totalRevenue = useDbOverview
     ? realTotals.total_revenue
-    : fallbackActiveOrders.reduce((s, o) => s + o.total, 0);
+    : fallbackActiveOrders.reduce((s, o) => s + getOrderRevenueAmount(o), 0);
   const totalOrders = useDbOverview ? realTotals.total_orders : orders.length;
   const deliveredOrdersCount = useDbOverview
     ? realTotals.delivered_orders
@@ -896,24 +915,24 @@ export default function SuperAdmin() {
     const rev = sqlRow
       ? sqlRow.total_revenue
       : orgOrders
-          .filter((o) => o.status !== "Cancelled")
-          .reduce((s, o) => s + o.total, 0);
+          .filter((o) => isOrderCountedForRevenue(o))
+          .reduce((s, o) => s + getOrderRevenueAmount(o), 0);
     const netSales = sqlRow
       ? sqlRow.net_merchandise_sales
       : orgOrders
-          .filter((o) => o.status !== "Cancelled" && o.status !== "Placed")
+          .filter((o) => isOrderCountedForRevenue(o) && o.status !== "Placed")
           .reduce(
             (s, o) =>
               s +
               (o.subtotal !== undefined
-                ? o.subtotal
+                ? Math.max(0, o.subtotal - (o.discountAmount ?? 0))
                 : Math.max(0, o.total - (o.deliveryFee ?? 0))),
             0
           );
     const netCount = sqlRow
       ? sqlRow.active_excl_pending_orders
       : orgOrders.filter(
-          (o) => o.status !== "Cancelled" && o.status !== "Placed"
+          (o) => isOrderCountedForRevenue(o) && o.status !== "Placed"
         ).length;
     return {
       orgKey: k,
@@ -2080,8 +2099,8 @@ export default function SuperAdmin() {
                     (o) => o.orgSlug === org.slug || o.orgKey === org.orgKey
                   );
                   const rev = orgOrds
-                    .filter((o) => o.status !== "Cancelled")
-                    .reduce((s, o) => s + o.total, 0);
+                    .filter((o) => isOrderCountedForRevenue(o))
+                    .reduce((s, o) => s + getOrderRevenueAmount(o), 0);
 
                   return (
                     <div
@@ -2251,7 +2270,11 @@ export default function SuperAdmin() {
                     }}
                   >
                     <option value="all">All Statuses</option>
-                    {[...ORDER_STAGES, "Cancelled" as OrderStatus].map(
+                    {[
+                      ...ORDER_STAGES,
+                      "Returned / Refunded" as OrderStatus,
+                      "Cancelled" as OrderStatus,
+                    ].map(
                       (stage) => (
                         <option key={stage} value={stage}>
                           {stage}
@@ -2390,17 +2413,34 @@ export default function SuperAdmin() {
                               {o.total.toLocaleString()}
                             </td>
                             <td className="py-3">
-                              <span
-                                className={`text-xs px-2 py-0.5 rounded-full ${
-                                  o.status === "Delivered"
-                                    ? "bg-emerald-500/20 text-emerald-400"
-                                    : o.status === "Cancelled"
-                                      ? "bg-red-500/20 text-red-400"
-                                      : "bg-blue-500/20 text-blue-400"
-                                }`}
-                              >
-                                {o.status}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span
+                                  className={`text-xs px-2 py-0.5 rounded-full ${
+                                    o.status === "Delivered"
+                                      ? "bg-emerald-500/20 text-emerald-400"
+                                      : o.status === "Cancelled"
+                                        ? "bg-red-500/20 text-red-400"
+                                        : o.status === "Returned / Refunded"
+                                          ? "bg-amber-500/20 text-amber-400"
+                                          : "bg-blue-500/20 text-blue-400"
+                                  }`}
+                                >
+                                  {o.status}
+                                </span>
+                                {(o.paymentStatus || o.paymentMethod) && (
+                                  <span
+                                    className="text-[10px] px-1.5 py-0.5 rounded"
+                                    style={{
+                                      background: "#2e2e4a",
+                                      color: "#c4b5fd",
+                                    }}
+                                  >
+                                    {[o.paymentMethod, o.paymentStatus]
+                                      .filter(Boolean)
+                                      .join(" · ")}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-3">
                               <button
