@@ -436,6 +436,10 @@ Deno.serve(async (req: Request) => {
       }
 
       const inlineRefund = parseJsonObject(record.refund);
+      const statusLower = status.trim().toLowerCase();
+      const hasReturnOrderStatus =
+        statusLower.includes("return") || statusLower.includes("refund");
+
       if (inlineRefund && Object.keys(inlineRefund).length > 0) {
         const payStatus = String(record.payment_status ?? "").toLowerCase();
         const refAmt = Number(
@@ -461,6 +465,45 @@ Deno.serve(async (req: Request) => {
           },
           { onConflict: "org_code,request_number" }
         );
+      } else if (hasReturnOrderStatus) {
+        const { data: existingReturn } = await admin
+          .from("returns")
+          .select("id")
+          .eq("org_code", orgCode)
+          .eq("order_number", orderNumber)
+          .maybeSingle();
+        if (!existingReturn?.id) {
+          const derivedReturnStatus =
+            statusLower.includes("refunded") && !statusLower.includes("return/")
+              ? "Refunded"
+              : "Requested";
+          await admin.from("returns").upsert(
+            {
+              org_code: orgCode,
+              request_number: `RET-${orderNumber}`,
+              order_number: orderNumber,
+              customer_name: customerName || `${orgName} Customer`,
+              reason: `Order marked ${status} in store`,
+              refund_amount: total,
+              status: derivedReturnStatus,
+              restocked: false,
+              created_at: record.created_at
+                ? String(record.created_at)
+                : new Date().toISOString(),
+            },
+            { onConflict: "org_code,request_number" }
+          );
+          if (returnAlertsEnabled && oldStatus !== newStatusLower) {
+            await admin.from("notifications").insert({
+              title: `Return ${orderNumber} (${orgName})`,
+              message: `${customerName || orderNumber} · ${derivedReturnStatus} · ₱${total.toLocaleString()}`,
+              type: "return",
+              read: false,
+              org_code: orgCode,
+              organization: orgName,
+            });
+          }
+        }
       }
 
       return new Response(
@@ -472,7 +515,12 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    if (table === "return_requests") {
+    if (
+      table === "return_requests" ||
+      table === "returns" ||
+      table === "refund_requests" ||
+      table === "refunds"
+    ) {
       const orderNumber = String(
         record.order_number ?? record.order_id ?? record.id ?? ""
       );

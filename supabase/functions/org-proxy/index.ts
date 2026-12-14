@@ -418,35 +418,63 @@ function buildOrgReturns(
     });
   }
 
-  // Extract inline `orders.refund` JSON objects (e.g. ORG-2 Appliance Marketplace)
+  // Extract inline `orders.refund` JSON objects OR orders whose status is Return/Refund
   for (const o of orderRows) {
-    const refundObj = parseJsonObject(o.refund);
-    if (!refundObj || Object.keys(refundObj).length === 0) continue;
     const orderNum = String(o.order_number ?? o.id ?? "");
     if (!orderNum || coveredOrderKeys.has(orderNum)) continue;
 
-    const buyer = extractBuyer(o);
-    const refundAmt = Number(
-      refundObj.amount ?? refundObj.refund_amount ?? resolveOrderTotal(o)
-    );
-    const payStatus = String(o.payment_status ?? "").toLowerCase();
-    const rawStatus =
-      refundObj.status ?? (payStatus.includes("refund") ? "Refunded" : "Requested");
-    const reasonText = String(
-      refundObj.reason ?? refundObj.note ?? refundObj.message ?? "Order refund request"
-    );
+    const refundObj = parseJsonObject(o.refund);
+    const hasInlineRefund = Boolean(refundObj && Object.keys(refundObj).length > 0);
+    const statusStr = String(o.status ?? "").trim();
+    const statusLower = statusStr.toLowerCase();
+    const hasReturnOrderStatus =
+      statusLower.includes("return") || statusLower.includes("refund");
 
-    out.push({
-      org_code: cfg.orgCode,
-      request_number: `REF-${orderNum}`,
-      order_number: orderNum,
-      customer_name: buyer.name === "Customer" ? `${cfg.orgName} Buyer` : buyer.name,
-      reason: reasonText,
-      refund_amount: Number.isFinite(refundAmt) ? refundAmt : 0,
-      status: normalizeReturnStatus(rawStatus),
-      restocked: Boolean(refundObj.restocked ?? false),
-      created_at: o.created_at ? String(o.created_at) : new Date().toISOString(),
-    });
+    if (!hasInlineRefund && !hasReturnOrderStatus) continue;
+
+    const buyer = extractBuyer(o);
+    const customerLabel =
+      buyer.name === "Customer" ? `${cfg.orgName} Buyer` : buyer.name;
+
+    if (hasInlineRefund && refundObj) {
+      const refundAmt = Number(
+        refundObj.amount ?? refundObj.refund_amount ?? resolveOrderTotal(o)
+      );
+      const payStatus = String(o.payment_status ?? "").toLowerCase();
+      const rawStatus =
+        refundObj.status ?? (payStatus.includes("refund") ? "Refunded" : "Requested");
+      const reasonText = String(
+        refundObj.reason ?? refundObj.note ?? refundObj.message ?? "Order refund request"
+      );
+
+      out.push({
+        org_code: cfg.orgCode,
+        request_number: `REF-${orderNum}`,
+        order_number: orderNum,
+        customer_name: customerLabel,
+        reason: reasonText,
+        refund_amount: Number.isFinite(refundAmt) ? refundAmt : 0,
+        status: normalizeReturnStatus(rawStatus),
+        restocked: Boolean(refundObj.restocked ?? false),
+        created_at: o.created_at ? String(o.created_at) : new Date().toISOString(),
+      });
+    } else {
+      out.push({
+        org_code: cfg.orgCode,
+        request_number: `RET-${orderNum}`,
+        order_number: orderNum,
+        customer_name: customerLabel,
+        reason: `Order marked ${statusStr} in store`,
+        refund_amount: resolveOrderTotal(o),
+        status:
+          statusLower.includes("refunded") && !statusLower.includes("return/")
+            ? "Refunded"
+            : "Requested",
+        restocked: false,
+        created_at: o.created_at ? String(o.created_at) : new Date().toISOString(),
+      });
+    }
+    coveredOrderKeys.add(orderNum);
   }
 
   return out;
@@ -1647,45 +1675,52 @@ async function fetchOrgResource(
     // Resource === "customers":
     // Prefer dedicated customers table, then customer_profiles, then registered profiles with email+role.
     if (resource === "returns") {
-      const retRes = await fetchTableSmart(
-        orgUrl,
-        orgKey,
+      for (const candidateTable of [
         "return_requests",
-        controller.signal
-      );
-      if (retRes.ok) {
-        return {
-          orgCode: cfg.orgCode,
-          slug: cfg.slug,
-          label: cfg.label,
-          orgName: cfg.orgName,
-          status: "online",
-          complete: retRes.complete,
-          authoritativeCustomers: false,
-          rows: retRes.data,
-        };
-      }
-      if (retRes.status === 404) {
-        return {
-          orgCode: cfg.orgCode,
-          slug: cfg.slug,
-          label: cfg.label,
-          orgName: cfg.orgName,
-          status: "online",
-          complete: true,
-          authoritativeCustomers: false,
-          rows: [],
-        };
+        "returns",
+        "refund_requests",
+        "refunds",
+      ]) {
+        const retRes = await fetchTableSmart(
+          orgUrl,
+          orgKey,
+          candidateTable,
+          controller.signal
+        );
+        if (retRes.ok) {
+          return {
+            orgCode: cfg.orgCode,
+            slug: cfg.slug,
+            label: cfg.label,
+            orgName: cfg.orgName,
+            status: "online",
+            complete: retRes.complete,
+            authoritativeCustomers: false,
+            rows: retRes.data,
+          };
+        }
+        if (retRes.status !== 404) {
+          return {
+            orgCode: cfg.orgCode,
+            slug: cfg.slug,
+            label: cfg.label,
+            orgName: cfg.orgName,
+            status: "offline",
+            complete: false,
+            authoritativeCustomers: false,
+            error: `HTTP ${retRes.status}`,
+            rows: [],
+          };
+        }
       }
       return {
         orgCode: cfg.orgCode,
         slug: cfg.slug,
         label: cfg.label,
         orgName: cfg.orgName,
-        status: "offline",
-        complete: false,
+        status: "online",
+        complete: true,
         authoritativeCustomers: false,
-        error: `HTTP ${retRes.status}`,
         rows: [],
       };
     }
