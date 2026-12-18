@@ -202,6 +202,121 @@ export function getOrderRevenueAmount(order: {
   return total;
 }
 
+/**
+ * Canonical aligned payment method labels across ORG-1, ORG-2, and ORG-3.
+ * Maps org-specific variants (e.g. "Cash on delivery", "PayMaya", "Credit Card",
+ * and ORG-2's `orders.payment` values) into one consistent vocabulary.
+ */
+export const ALIGNED_PAYMENT_METHODS = [
+  "COD",
+  "GCash",
+  "Maya",
+  "Credit / Debit Card",
+] as const;
+
+export type AlignedOrderPaymentMethod =
+  (typeof ALIGNED_PAYMENT_METHODS)[number];
+
+export function normalizeOrderPaymentMethod(
+  raw?: unknown
+): string | undefined {
+  let text = "";
+  if (typeof raw === "string") {
+    text = raw.trim();
+  } else if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const candidate = obj.method ?? obj.type ?? obj.label ?? obj.name;
+    if (typeof candidate === "string") text = candidate.trim();
+  }
+  if (!text) return undefined;
+
+  const s = text.toLowerCase();
+  if (
+    s === "cod" ||
+    s === "cash" ||
+    s === "cash_on_delivery" ||
+    s.includes("cash on delivery") ||
+    s.includes("(cod)")
+  ) {
+    return "COD";
+  }
+  if (s.includes("gcash") || s === "g-cash") {
+    return "GCash";
+  }
+  if (s.includes("maya")) {
+    return "Maya";
+  }
+  if (
+    s.includes("card") ||
+    s === "credit" ||
+    s === "debit" ||
+    s === "visa" ||
+    s === "mastercard"
+  ) {
+    return "Credit / Debit Card";
+  }
+  if (s.includes("bank") || s === "bdo" || s === "bpi" || s === "unionbank") {
+    return "Bank Transfer";
+  }
+  return text;
+}
+
+export function extractOrderPaymentMethod(
+  row: Record<string, unknown>
+): string | undefined {
+  for (const key of [
+    "payment_method",
+    "paymentMethod",
+    "payment",
+    "payment_type",
+    "paymentType",
+    "payment_channel",
+    "method",
+    "gateway",
+  ]) {
+    const normalized = normalizeOrderPaymentMethod(row[key]);
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
+export function formatPaymentStatusLabel(raw?: string | null): string {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "pay on delivery") return "Pay on Delivery";
+  if (s === "pending cod") return "Pending COD";
+  if (s === "payment verified" || s === "payment_verified" || s === "payment-verified") {
+    return "Payment Verified";
+  }
+  if (s === "paid") return "Paid";
+  if (s === "pending") return "Pending";
+  if (s === "unpaid") return "Unpaid";
+  if (s === "failed") return "Failed";
+  if (s === "cancelled" || s === "canceled") return "Cancelled";
+  return s.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function getPaymentMethodStyle(method?: string | null): {
+  bg: string;
+  color: string;
+  border: string;
+} {
+  const normalized = normalizeOrderPaymentMethod(method) ?? "";
+  if (normalized === "COD") {
+    return { bg: "#f59e0b1f", color: "#fbbf24", border: "#f59e0b44" };
+  }
+  if (normalized === "GCash") {
+    return { bg: "#38bdf81f", color: "#38bdf8", border: "#38bdf844" };
+  }
+  if (normalized === "Maya") {
+    return { bg: "#10b9811f", color: "#34d399", border: "#10b98144" };
+  }
+  if (normalized === "Credit / Debit Card") {
+    return { bg: "#8b5cf61f", color: "#c4b5fd", border: "#8b5cf644" };
+  }
+  return { bg: "#2e2e4a88", color: "#cbd5e1", border: "#3e3e60" };
+}
+
 export const ORDER_STAGES: OrderStatus[] = [
   "Placed",
   "Processing",

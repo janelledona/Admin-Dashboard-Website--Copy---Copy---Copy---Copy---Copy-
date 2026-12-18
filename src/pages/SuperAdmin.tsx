@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router";
 import AdminQuickTools from "@/components/AdminQuickTools";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import ModalForm from "@/components/ModalForm";
+import OverviewInsightsSection from "@/components/OverviewInsightsSection";
 import Pagination from "@/components/Pagination";
 import { useToast } from "@/components/ToastProvider";
 import {
@@ -22,11 +23,15 @@ import {
 import { useApp } from "@/context/useApp";
 import { lazyWithReload } from "@/lib/lazyWithReload";
 import {
+  ALIGNED_PAYMENT_METHODS,
   filterNotificationsByOrg,
+  formatPaymentStatusLabel,
   getDailySalesSeries,
   getInitials,
   getOrderRevenueAmount,
+  getPaymentMethodStyle,
   isOrderCountedForRevenue,
+  normalizeOrderPaymentMethod,
   ORDER_STAGES,
   ORG_META,
   orgCodeToKey,
@@ -203,6 +208,31 @@ function OrderTimeline({
             <span style={{ color: "#8888aa" }}>Customer Email</span>
             <span style={{ color: "#e8e8f0" }}>
               {order.customerEmail || "—"}
+            </span>
+          </div>
+          <div className="flex justify-between items-center text-xs mb-2">
+            <span style={{ color: "#8888aa" }}>Payment Method</span>
+            <span className="flex items-center gap-1.5">
+              {(() => {
+                const method = normalizeOrderPaymentMethod(order.paymentMethod);
+                if (!method) {
+                  return <span style={{ color: "#8888aa" }}>Unspecified</span>;
+                }
+                const pmStyle = getPaymentMethodStyle(method);
+                return (
+                  <span
+                    className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                    style={{ background: pmStyle.bg, color: pmStyle.color }}
+                  >
+                    {method}
+                  </span>
+                );
+              })()}
+              {order.paymentStatus && (
+                <span className="text-[11px]" style={{ color: "#8888aa" }}>
+                  · {formatPaymentStatusLabel(order.paymentStatus)}
+                </span>
+              )}
             </span>
           </div>
           <div className="flex justify-between text-xs mb-2">
@@ -748,6 +778,7 @@ export default function SuperAdmin() {
   // Filters
   const [orderSearch, setOrderSearch] = useState("");
   const [orderStatus, setOrderStatus] = useState<"all" | OrderStatus>("all");
+  const [orderPaymentMethod, setOrderPaymentMethod] = useState<string>("all");
   const [orderSort, setOrderSort] = useState<
     "newest" | "oldest" | "highest" | "lowest"
   >("newest");
@@ -985,18 +1016,25 @@ export default function SuperAdmin() {
   const filteredOrders = [...orders]
     .filter((order) => {
       const search = orderSearch.toLowerCase().trim();
+      const normalizedMethod =
+        normalizeOrderPaymentMethod(order.paymentMethod) ?? "Unspecified";
       const matchesSearch =
         !search ||
         order.orderNumber.toLowerCase().includes(search) ||
         order.customerName.toLowerCase().includes(search) ||
         order.customerEmail.toLowerCase().includes(search) ||
         order.organization.toLowerCase().includes(search) ||
-        order.orgCode.toLowerCase().includes(search);
+        order.orgCode.toLowerCase().includes(search) ||
+        normalizedMethod.toLowerCase().includes(search) ||
+        (order.paymentStatus ?? "").toLowerCase().includes(search);
 
       const matchesStatus =
         orderStatus === "all" || order.status === orderStatus;
 
-      return matchesSearch && matchesStatus;
+      const matchesPayment =
+        orderPaymentMethod === "all" || normalizedMethod === orderPaymentMethod;
+
+      return matchesSearch && matchesStatus && matchesPayment;
     })
     .sort((a, b) => {
       if (orderSort === "highest") return b.total - a.total;
@@ -1701,6 +1739,25 @@ export default function SuperAdmin() {
                   )
                 )}
               </div>
+
+              <OverviewInsightsSection
+                activeOrg={activeOrg}
+                organizations={organizations}
+                customers={customers}
+                orders={orders}
+                onSelectCustomer={(customerId) => setProfileCustomer(customerId)}
+                onTrackOrder={(orderId) => setTrackingOrderId(orderId)}
+                onViewOrgCustomers={(orgSlug) => {
+                  if (orgSlug) setSelectedOrgSlug(orgSlug);
+                  setActiveNav("customers");
+                }}
+                onViewPaymentOrders={(method) => {
+                  setOrderPaymentMethod(method);
+                  setOrdPage(1);
+                  setActiveNav("orders");
+                }}
+                onViewAllOrders={() => setActiveNav("orders")}
+              />
             </div>
           )}
 
@@ -2261,9 +2318,10 @@ export default function SuperAdmin() {
                   />
                   <select
                     value={orderStatus}
-                    onChange={(e) =>
-                      setOrderStatus(e.target.value as "all" | OrderStatus)
-                    }
+                    onChange={(e) => {
+                      setOrderStatus(e.target.value as "all" | OrderStatus);
+                      setOrdPage(1);
+                    }}
                     className="px-3 py-2.5 rounded-xl text-xs text-white outline-none"
                     style={{
                       background: "#13131f",
@@ -2282,6 +2340,26 @@ export default function SuperAdmin() {
                         </option>
                       )
                     )}
+                  </select>
+                  <select
+                    value={orderPaymentMethod}
+                    onChange={(e) => {
+                      setOrderPaymentMethod(e.target.value);
+                      setOrdPage(1);
+                    }}
+                    className="px-3 py-2.5 rounded-xl text-xs text-white outline-none"
+                    style={{
+                      background: "#13131f",
+                      border: "1px solid #2e2e4a",
+                    }}
+                  >
+                    <option value="all">All Payment Methods</option>
+                    {ALIGNED_PAYMENT_METHODS.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                    <option value="Unspecified">Unspecified</option>
                   </select>
                   <select
                     value={orderSort}
@@ -2315,11 +2393,15 @@ export default function SuperAdmin() {
                     Showing {filteredOrders.length} of {orders.length} live
                     orders
                   </span>
-                  {(orderSearch || orderStatus !== "all") && (
+                  {(orderSearch ||
+                    orderStatus !== "all" ||
+                    orderPaymentMethod !== "all") && (
                     <button
                       onClick={() => {
                         setOrderSearch("");
                         setOrderStatus("all");
+                        setOrderPaymentMethod("all");
+                        setOrdPage(1);
                       }}
                       className="px-3 py-1.5 rounded-lg text-xs font-medium hover:opacity-80"
                       style={{ background: "#f8717115", color: "#f87171" }}
@@ -2338,17 +2420,18 @@ export default function SuperAdmin() {
                 }}
               >
                 <div className="overflow-x-auto">
-                  <table className="table-fixed w-full text-sm min-w-[780px]">
+                  <table className="table-fixed w-full text-sm min-w-[920px]">
                     <thead>
                       <tr style={{ borderBottom: "1px solid #2e2e4a" }}>
                         {[
-                          { label: "Order ID", width: "w-[15%]" },
-                          { label: "Customer", width: "w-[20%]" },
-                          { label: "Date", width: "w-[12%]" },
-                          { label: "Organization", width: "w-[18%]" },
-                          { label: "Total", width: "w-[12%]" },
-                          { label: "Status", width: "w-[13%]" },
-                          { label: "", width: "w-[10%]" },
+                          { label: "Order ID", width: "w-[13%]" },
+                          { label: "Customer", width: "w-[18%]" },
+                          { label: "Date", width: "w-[10%]" },
+                          { label: "Organization", width: "w-[16%]" },
+                          { label: "Payment", width: "w-[14%]" },
+                          { label: "Total", width: "w-[11%]" },
+                          { label: "Status", width: "w-[10%]" },
+                          { label: "", width: "w-[8%]" },
                         ].map(({ label, width }) => (
                           <th
                             key={label || "actions"}
@@ -2365,6 +2448,15 @@ export default function SuperAdmin() {
                         .slice((ordPage - 1) * ordPageSize, ordPage * ordPageSize)
                         .map((o) => {
                         const orgColor = ORG_META[o.orgKey].color;
+                        const paymentMethodLabel = normalizeOrderPaymentMethod(
+                          o.paymentMethod
+                        );
+                        const pmStyle = paymentMethodLabel
+                          ? getPaymentMethodStyle(paymentMethodLabel)
+                          : null;
+                        const payStatusLabel = formatPaymentStatusLabel(
+                          o.paymentStatus
+                        );
                         return (
                           <tr
                             key={o.id}
@@ -2406,6 +2498,46 @@ export default function SuperAdmin() {
                                 {o.organization}
                               </span>
                             </td>
+                            <td className="py-3">
+                              {paymentMethodLabel && pmStyle ? (
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span
+                                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap"
+                                    style={{
+                                      background: pmStyle.bg,
+                                      color: pmStyle.color,
+                                    }}
+                                  >
+                                    {paymentMethodLabel}
+                                  </span>
+                                  {payStatusLabel && (
+                                    <span
+                                      className="text-[10px]"
+                                      style={{ color: "#8888aa" }}
+                                    >
+                                      {payStatusLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="flex flex-col items-start gap-0.5">
+                                  <span
+                                    className="text-xs"
+                                    style={{ color: "#8888aa" }}
+                                  >
+                                    —
+                                  </span>
+                                  {payStatusLabel && (
+                                    <span
+                                      className="text-[10px]"
+                                      style={{ color: "#8888aa" }}
+                                    >
+                                      {payStatusLabel}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </td>
                             <td
                               className="py-3 font-bold font-mono"
                               style={{ color: "#e8e8f0" }}
@@ -2414,34 +2546,19 @@ export default function SuperAdmin() {
                               {o.total.toLocaleString()}
                             </td>
                             <td className="py-3">
-                              <div className="flex flex-wrap items-center gap-1">
-                                <span
-                                  className={`text-xs px-2 py-0.5 rounded-full ${
-                                    o.status === "Delivered"
-                                      ? "bg-emerald-500/20 text-emerald-400"
-                                      : o.status === "Cancelled"
-                                        ? "bg-red-500/20 text-red-400"
-                                        : o.status === "Returned / Refunded"
-                                          ? "bg-amber-500/20 text-amber-400"
-                                          : "bg-blue-500/20 text-blue-400"
-                                  }`}
-                                >
-                                  {o.status}
-                                </span>
-                                {(o.paymentStatus || o.paymentMethod) && (
-                                  <span
-                                    className="text-[10px] px-1.5 py-0.5 rounded"
-                                    style={{
-                                      background: "#2e2e4a",
-                                      color: "#c4b5fd",
-                                    }}
-                                  >
-                                    {[o.paymentMethod, o.paymentStatus]
-                                      .filter(Boolean)
-                                      .join(" · ")}
-                                  </span>
-                                )}
-                              </div>
+                              <span
+                                className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${
+                                  o.status === "Delivered"
+                                    ? "bg-emerald-500/20 text-emerald-400"
+                                    : o.status === "Cancelled"
+                                      ? "bg-red-500/20 text-red-400"
+                                      : o.status === "Returned / Refunded"
+                                        ? "bg-amber-500/20 text-amber-400"
+                                        : "bg-blue-500/20 text-blue-400"
+                                }`}
+                              >
+                                {o.status}
+                              </span>
                             </td>
                             <td className="py-3">
                               <button
@@ -2461,7 +2578,7 @@ export default function SuperAdmin() {
                       {filteredOrders.length === 0 && (
                         <tr>
                           <td
-                            colSpan={7}
+                            colSpan={8}
                             className="py-10 text-center text-xs"
                             style={{ color: "#8888aa" }}
                           >

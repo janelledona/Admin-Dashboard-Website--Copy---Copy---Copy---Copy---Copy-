@@ -259,10 +259,61 @@ function resolveOrderPaymentStatus(row: Record<string, unknown>): string | null 
   return null;
 }
 
+function normalizeAlignedPaymentMethod(raw: unknown): string | null {
+  let text = "";
+  if (typeof raw === "string") {
+    text = raw.trim();
+  } else if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const candidate = obj.method ?? obj.type ?? obj.label ?? obj.name;
+    if (typeof candidate === "string") text = candidate.trim();
+  }
+  if (!text) return null;
+
+  const s = text.toLowerCase();
+  if (
+    s === "cod" ||
+    s === "cash" ||
+    s === "cash_on_delivery" ||
+    s.includes("cash on delivery") ||
+    s.includes("(cod)")
+  ) {
+    return "COD";
+  }
+  if (s.includes("gcash") || s === "g-cash") {
+    return "GCash";
+  }
+  if (s.includes("maya")) {
+    return "Maya";
+  }
+  if (
+    s.includes("card") ||
+    s === "credit" ||
+    s === "debit" ||
+    s === "visa" ||
+    s === "mastercard"
+  ) {
+    return "Credit / Debit Card";
+  }
+  if (s.includes("bank") || s === "bdo" || s === "bpi" || s === "unionbank") {
+    return "Bank Transfer";
+  }
+  return text;
+}
+
 function resolveOrderPaymentMethod(row: Record<string, unknown>): string | null {
-  for (const key of ["payment_method", "paymentMethod", "method", "gateway"]) {
-    const val = row[key];
-    if (typeof val === "string" && val.trim()) return val.trim();
+  for (const key of [
+    "payment_method",
+    "paymentMethod",
+    "payment",
+    "payment_type",
+    "paymentType",
+    "payment_channel",
+    "method",
+    "gateway",
+  ]) {
+    const normalized = normalizeAlignedPaymentMethod(row[key]);
+    if (normalized) return normalized;
   }
   return null;
 }

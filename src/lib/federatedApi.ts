@@ -1,6 +1,7 @@
 import { supabase } from "@/lib/supabase";
 import {
   buildOrderMilestones,
+  extractOrderPaymentMethod,
   getInitials,
   normalizeOrderStatus,
   normalizeOrgKey,
@@ -207,12 +208,7 @@ function mapOrderRow(
             : row.is_paid === false
               ? "unpaid"
               : undefined,
-    paymentMethod:
-      typeof row.payment_method === "string" && row.payment_method.trim()
-        ? row.payment_method.trim()
-        : typeof row.paymentMethod === "string" && row.paymentMethod.trim()
-          ? row.paymentMethod.trim()
-          : undefined,
+    paymentMethod: extractOrderPaymentMethod(row),
     costTotal: resolvedCost.cost,
     costSource: resolvedCost.costSource,
     status,
